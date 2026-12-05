@@ -779,8 +779,14 @@ mod tests {
     fn test_silence_timeout_defaults_to_15_minutes() {
         use clap::Parser;
         let cli = Cli::try_parse_from(["nostaro", "watch", "--json"]).unwrap();
-        if let Commands::Watch { silence_timeout, .. } = cli.command {
-            assert_eq!(silence_timeout, commands::watch::DEFAULT_SILENCE_TIMEOUT_MINS);
+        if let Commands::Watch {
+            silence_timeout, ..
+        } = cli.command
+        {
+            assert_eq!(
+                silence_timeout,
+                commands::watch::DEFAULT_SILENCE_TIMEOUT_MINS
+            );
         } else {
             panic!("wrong command");
         }
@@ -789,15 +795,12 @@ mod tests {
     #[test]
     fn test_silence_timeout_is_accepted() {
         use clap::Parser;
-        let cli = Cli::try_parse_from([
-            "nostaro",
-            "watch",
-            "--json",
-            "--silence-timeout",
-            "30",
-        ])
-        .unwrap();
-        if let Commands::Watch { silence_timeout, .. } = cli.command {
+        let cli =
+            Cli::try_parse_from(["nostaro", "watch", "--json", "--silence-timeout", "30"]).unwrap();
+        if let Commands::Watch {
+            silence_timeout, ..
+        } = cli.command
+        {
             assert_eq!(silence_timeout, 30);
         } else {
             panic!("wrong command");

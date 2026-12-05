@@ -14,8 +14,7 @@ const MAX_EVENT_AGE_SECS: u64 = 300;
 /// Per-relay EVENT silence before disconnect/connect + re-REQ. `--silence-timeout` overrides.
 pub const DEFAULT_SILENCE_TIMEOUT_MINS: u64 = 15;
 #[cfg(test)]
-const DEFAULT_SILENCE_TIMEOUT: Duration =
-    Duration::from_secs(DEFAULT_SILENCE_TIMEOUT_MINS * 60);
+const DEFAULT_SILENCE_TIMEOUT: Duration = Duration::from_secs(DEFAULT_SILENCE_TIMEOUT_MINS * 60);
 /// Cap on remembered event IDs before the oldest are evicted, to bound memory growth.
 const MAX_SEEN_EVENTS: usize = 1000;
 /// Timeout for the best-effort author-name lookup in JSON mode. Kept short (unlike the
@@ -734,237 +733,240 @@ pub async fn run(
                     continue;
                 };
                 last_event.insert(relay_url, Instant::now());
-            if !dedup.accept(&event) {
-                continue;
-            }
-
-            // A replacement of our own follow list re-narrows the subscriptions; the event
-            // itself is not a watched notification, so stop processing it here.
-            if maybe_apply_follow_update(
-                &nostr_client,
-                &event,
-                &own_pubkey,
-                &mut watch_filter,
-                &mut active_ids,
-            )
-            .await?
-            {
-                continue;
-            }
-
-            // Channel messages are picked by the channel subscription and checked for
-            // channel membership below, but `--author` still applies to them. Everything
-            // else goes through the shared filter, exactly as in --json mode.
-            let reason = if event.kind == Kind::ChannelMessage && watching_channel.is_some() {
-                if !watch_filter.author_allowed(&event) {
+                if !dedup.accept(&event) {
                     continue;
                 }
-                None
-            } else if general_watch {
-                match watch_filter.match_event(&event) {
-                    Some(reason) => Some(reason),
-                    None => continue,
+
+                // A replacement of our own follow list re-narrows the subscriptions; the event
+                // itself is not a watched notification, so stop processing it here.
+                if maybe_apply_follow_update(
+                    &nostr_client,
+                    &event,
+                    &own_pubkey,
+                    &mut watch_filter,
+                    &mut active_ids,
+                )
+                .await?
+                {
+                    continue;
                 }
-            } else {
-                continue;
-            };
 
-            let (sender_name, sender_avatar) =
-                get_profile_info(&nostr_client, &event.pubkey, &mut profile_cache).await;
+                // Channel messages are picked by the channel subscription and checked for
+                // channel membership below, but `--author` still applies to them. Everything
+                // else goes through the shared filter, exactly as in --json mode.
+                let reason = if event.kind == Kind::ChannelMessage && watching_channel.is_some() {
+                    if !watch_filter.author_allowed(&event) {
+                        continue;
+                    }
+                    None
+                } else if general_watch {
+                    match watch_filter.match_event(&event) {
+                        Some(reason) => Some(reason),
+                        None => continue,
+                    }
+                } else {
+                    continue;
+                };
 
-            let note_id = event.id.to_bech32()?;
+                let (sender_name, sender_avatar) =
+                    get_profile_info(&nostr_client, &event.pubkey, &mut profile_cache).await;
 
-            let message = match event.kind {
-                Kind::ChannelMessage => {
-                    if let Some(ref ch_id) = watching_channel {
-                        // Check if this message belongs to the watched channel
-                        let belongs = event.tags.iter().any(|t| {
-                            if let Some(TagStandard::Event {
-                                event_id, marker, ..
-                            }) = t.as_standardized()
-                            {
-                                let marker_match =
-                                    marker.as_ref().is_some_and(|m| *m == Marker::Root);
-                                event_id.to_hex() == *ch_id && marker_match
-                            } else {
-                                false
+                let note_id = event.id.to_bech32()?;
+
+                let message = match event.kind {
+                    Kind::ChannelMessage => {
+                        if let Some(ref ch_id) = watching_channel {
+                            // Check if this message belongs to the watched channel
+                            let belongs = event.tags.iter().any(|t| {
+                                if let Some(TagStandard::Event {
+                                    event_id, marker, ..
+                                }) = t.as_standardized()
+                                {
+                                    let marker_match =
+                                        marker.as_ref().is_some_and(|m| *m == Marker::Root);
+                                    event_id.to_hex() == *ch_id && marker_match
+                                } else {
+                                    false
+                                }
+                            });
+                            if !belongs {
+                                continue;
                             }
-                        });
-                        if !belongs {
+                            let npub_str = event.pubkey.to_bech32()?;
+                            let msg = format!(
+                                "**{}**\nnpub: {}\nnote: {}\n\n{}",
+                                sender_name, npub_str, note_id, event.content
+                            );
+                            msg
+                        } else {
                             continue;
                         }
-                        let npub_str = event.pubkey.to_bech32()?;
-                        let msg = format!(
-                            "**{}**\nnpub: {}\nnote: {}\n\n{}",
-                            sender_name, npub_str, note_id, event.content
-                        );
-                        msg
-                    } else {
-                        continue;
                     }
-                }
-                Kind::TextNote => match reason {
-                    Some(MatchReason::Keyword(ref kw)) => format!(
-                        "🔍 **keyword match: {}**\n{}\n> {}\nnote: {}",
-                        kw, sender_name, event.content, note_id
-                    ),
-                    ref other => {
-                        let has_e_tag = event.tags.iter().any(|t| {
-                            matches!(t.as_standardized(), Some(TagStandard::Event { .. }))
-                        });
-                        let (emoji, label) = text_note_label(other.as_ref(), has_e_tag);
-                        format!(
-                            "{} **{}** from {}\n> {}\n🔗 {}",
-                            emoji, label, sender_name, event.content, note_id
-                        )
-                    }
-                },
-                Kind::Reaction => {
-                    let emoji = if event.content.is_empty() {
-                        "👍"
-                    } else {
-                        &event.content
-                    };
-                    let npub_str = event.pubkey.to_bech32()?;
-
-                    // Get the original event ID from e tag
-                    let original_event_id = event.tags.iter().find_map(|t| {
-                        if let Some(TagStandard::Event { event_id, .. }) = t.as_standardized() {
-                            Some(*event_id)
-                        } else {
-                            None
-                        }
-                    });
-
-                    let mut original_content_line = String::new();
-                    let mut original_note_str = "unknown".to_string();
-
-                    if let Some(orig_id) = original_event_id {
-                        original_note_str = orig_id
-                            .to_bech32()
-                            .unwrap_or_else(|_| "unknown".to_string());
-
-                        // Fetch the original post
-                        let filter = Filter::new().id(orig_id).kind(Kind::TextNote).limit(1);
-                        if let Ok(events) = nostr_client
-                            .fetch_events(filter, std::time::Duration::from_secs(5))
-                            .await
-                        {
-                            if let Some(orig_event) = events.first() {
-                                let content: String =
-                                    orig_event.content.chars().take(200).collect();
-                                let ellipsis = if orig_event.content.chars().count() > 200 {
-                                    "..."
-                                } else {
-                                    ""
-                                };
-                                original_content_line = format!("\n\n> {}{}", content, ellipsis);
-                            }
-                        }
-                    }
-
-                    format!(
-                        "**{}** reacted {}\nnpub: {}{}\nnote: {}\nreaction_note: {}",
-                        sender_name,
-                        emoji,
-                        npub_str,
-                        original_content_line,
-                        original_note_str,
-                        note_id
-                    )
-                }
-                k if k == Kind::from(9735u16) => {
-                    // Zap Receipt (NIP-57)
-                    let npub_str_val = event
-                        .pubkey
-                        .to_bech32()
-                        .unwrap_or_else(|_| event.pubkey.to_hex());
-
-                    // Parse description tag for zapper info
-                    let description_json = event.tags.iter().find_map(|t| {
-                        if t.kind() == TagKind::custom("description") {
-                            t.content().map(|s| s.to_string())
-                        } else {
-                            None
-                        }
-                    });
-
-                    let (zap_message, zapper_npub) = if let Some(desc_json) = description_json {
-                        if let Ok(zap_request) =
-                            serde_json::from_str::<serde_json::Value>(&desc_json)
-                        {
-                            let content = zap_request["content"].as_str().unwrap_or("").to_string();
-                            let zapper_npub = if let Some(pk_hex) = zap_request["pubkey"].as_str() {
-                                PublicKey::from_hex(pk_hex)
-                                    .ok()
-                                    .and_then(|pk| pk.to_bech32().ok())
-                                    .unwrap_or_else(|| pk_hex.to_string())
-                            } else {
-                                npub_str_val.clone()
-                            };
-                            (content, zapper_npub)
-                        } else {
-                            (String::new(), npub_str_val.clone())
-                        }
-                    } else {
-                        (String::new(), npub_str_val.clone())
-                    };
-
-                    let has_bolt11 = event
-                        .tags
-                        .iter()
-                        .any(|t| t.kind() == TagKind::custom("bolt11"));
-
-                    if has_bolt11 {
-                        if zap_message.is_empty() {
-                            format!("⚡ Zap受信！\nfrom: {}\nnote: {}", zapper_npub, note_id)
-                        } else {
+                    Kind::TextNote => match reason {
+                        Some(MatchReason::Keyword(ref kw)) => format!(
+                            "🔍 **keyword match: {}**\n{}\n> {}\nnote: {}",
+                            kw, sender_name, event.content, note_id
+                        ),
+                        ref other => {
+                            let has_e_tag = event.tags.iter().any(|t| {
+                                matches!(t.as_standardized(), Some(TagStandard::Event { .. }))
+                            });
+                            let (emoji, label) = text_note_label(other.as_ref(), has_e_tag);
                             format!(
-                                "⚡ Zap受信！\nfrom: {}\nメッセージ: {}\nnote: {}",
-                                zapper_npub, zap_message, note_id
+                                "{} **{}** from {}\n> {}\n🔗 {}",
+                                emoji, label, sender_name, event.content, note_id
                             )
                         }
-                    } else {
-                        continue;
+                    },
+                    Kind::Reaction => {
+                        let emoji = if event.content.is_empty() {
+                            "👍"
+                        } else {
+                            &event.content
+                        };
+                        let npub_str = event.pubkey.to_bech32()?;
+
+                        // Get the original event ID from e tag
+                        let original_event_id = event.tags.iter().find_map(|t| {
+                            if let Some(TagStandard::Event { event_id, .. }) = t.as_standardized() {
+                                Some(*event_id)
+                            } else {
+                                None
+                            }
+                        });
+
+                        let mut original_content_line = String::new();
+                        let mut original_note_str = "unknown".to_string();
+
+                        if let Some(orig_id) = original_event_id {
+                            original_note_str = orig_id
+                                .to_bech32()
+                                .unwrap_or_else(|_| "unknown".to_string());
+
+                            // Fetch the original post
+                            let filter = Filter::new().id(orig_id).kind(Kind::TextNote).limit(1);
+                            if let Ok(events) = nostr_client
+                                .fetch_events(filter, std::time::Duration::from_secs(5))
+                                .await
+                            {
+                                if let Some(orig_event) = events.first() {
+                                    let content: String =
+                                        orig_event.content.chars().take(200).collect();
+                                    let ellipsis = if orig_event.content.chars().count() > 200 {
+                                        "..."
+                                    } else {
+                                        ""
+                                    };
+                                    original_content_line =
+                                        format!("\n\n> {}{}", content, ellipsis);
+                                }
+                            }
+                        }
+
+                        format!(
+                            "**{}** reacted {}\nnpub: {}{}\nnote: {}\nreaction_note: {}",
+                            sender_name,
+                            emoji,
+                            npub_str,
+                            original_content_line,
+                            original_note_str,
+                            note_id
+                        )
                     }
-                }
-                k if extra_kinds.contains(&k.as_u16()) => {
-                    // Generic custom kind notification
-                    let npub_str_val = event
-                        .pubkey
-                        .to_bech32()
-                        .unwrap_or_else(|_| event.pubkey.to_hex());
-                    let content_preview: String = event.content.chars().take(500).collect();
-                    let ellipsis = if event.content.chars().count() > 500 {
-                        "..."
-                    } else {
-                        ""
-                    };
-                    format!(
-                        "📡 kind:{} from {}\n> {}{}\nnote: {}",
-                        k.as_u16(),
-                        npub_str_val,
-                        content_preview,
-                        ellipsis,
-                        note_id
-                    )
-                }
-                _ => continue,
-            };
+                    k if k == Kind::from(9735u16) => {
+                        // Zap Receipt (NIP-57)
+                        let npub_str_val = event
+                            .pubkey
+                            .to_bech32()
+                            .unwrap_or_else(|_| event.pubkey.to_hex());
 
-            println!("[{}] {}", chrono::Local::now().format("%H:%M:%S"), message);
+                        // Parse description tag for zapper info
+                        let description_json = event.tags.iter().find_map(|t| {
+                            if t.kind() == TagKind::custom("description") {
+                                t.content().map(|s| s.to_string())
+                            } else {
+                                None
+                            }
+                        });
 
-            if let Err(e) = send_discord_webhook(
-                &http_client,
-                webhook_url,
-                &message,
-                &sender_name,
-                sender_avatar.as_deref(),
-            )
-            .await
-            {
-                eprintln!("Webhook error: {}", e);
-            }
+                        let (zap_message, zapper_npub) = if let Some(desc_json) = description_json {
+                            if let Ok(zap_request) =
+                                serde_json::from_str::<serde_json::Value>(&desc_json)
+                            {
+                                let content =
+                                    zap_request["content"].as_str().unwrap_or("").to_string();
+                                let zapper_npub =
+                                    if let Some(pk_hex) = zap_request["pubkey"].as_str() {
+                                        PublicKey::from_hex(pk_hex)
+                                            .ok()
+                                            .and_then(|pk| pk.to_bech32().ok())
+                                            .unwrap_or_else(|| pk_hex.to_string())
+                                    } else {
+                                        npub_str_val.clone()
+                                    };
+                                (content, zapper_npub)
+                            } else {
+                                (String::new(), npub_str_val.clone())
+                            }
+                        } else {
+                            (String::new(), npub_str_val.clone())
+                        };
+
+                        let has_bolt11 = event
+                            .tags
+                            .iter()
+                            .any(|t| t.kind() == TagKind::custom("bolt11"));
+
+                        if has_bolt11 {
+                            if zap_message.is_empty() {
+                                format!("⚡ Zap受信！\nfrom: {}\nnote: {}", zapper_npub, note_id)
+                            } else {
+                                format!(
+                                    "⚡ Zap受信！\nfrom: {}\nメッセージ: {}\nnote: {}",
+                                    zapper_npub, zap_message, note_id
+                                )
+                            }
+                        } else {
+                            continue;
+                        }
+                    }
+                    k if extra_kinds.contains(&k.as_u16()) => {
+                        // Generic custom kind notification
+                        let npub_str_val = event
+                            .pubkey
+                            .to_bech32()
+                            .unwrap_or_else(|_| event.pubkey.to_hex());
+                        let content_preview: String = event.content.chars().take(500).collect();
+                        let ellipsis = if event.content.chars().count() > 500 {
+                            "..."
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "📡 kind:{} from {}\n> {}{}\nnote: {}",
+                            k.as_u16(),
+                            npub_str_val,
+                            content_preview,
+                            ellipsis,
+                            note_id
+                        )
+                    }
+                    _ => continue,
+                };
+
+                println!("[{}] {}", chrono::Local::now().format("%H:%M:%S"), message);
+
+                if let Err(e) = send_discord_webhook(
+                    &http_client,
+                    webhook_url,
+                    &message,
+                    &sender_name,
+                    sender_avatar.as_deref(),
+                )
+                .await
+                {
+                    eprintln!("Webhook error: {}", e);
+                }
             }
         }
     }
@@ -1307,30 +1309,30 @@ async fn watch_json(
                     continue;
                 };
                 last_event.insert(relay_url, Instant::now());
-            if !dedup.accept(&event) {
-                continue;
-            }
+                if !dedup.accept(&event) {
+                    continue;
+                }
 
-            if maybe_apply_follow_update(
-                nostr_client,
-                &event,
-                &own_pubkey,
-                watch_filter,
-                &mut active_ids,
-            )
-            .await?
-            {
-                continue;
-            }
+                if maybe_apply_follow_update(
+                    nostr_client,
+                    &event,
+                    &own_pubkey,
+                    watch_filter,
+                    &mut active_ids,
+                )
+                .await?
+                {
+                    continue;
+                }
 
-            if watch_filter.match_event(&event).is_none() {
-                continue;
-            }
+                if watch_filter.match_event(&event).is_none() {
+                    continue;
+                }
 
-            match build_json_event(nostr_client, &event, &mut author_name_cache).await {
-                Ok(line) => println!("{}", line),
-                Err(e) => eprintln!("Failed to serialize event {}: {}", event.id, e),
-            }
+                match build_json_event(nostr_client, &event, &mut author_name_cache).await {
+                    Ok(line) => println!("{}", line),
+                    Err(e) => eprintln!("Failed to serialize event {}: {}", event.id, e),
+                }
             }
         }
     }
@@ -2330,7 +2332,10 @@ mod tests {
         let closed = closed_notification("sub1", "rate-limited: too many");
         let target = closed_resubscribe(&closed).expect("CLOSED must request resubscribe");
         assert_eq!(target.relay_url, example_relay().to_string());
-        assert_eq!(target.subscription_id, SubscriptionId::new("sub1").to_string());
+        assert_eq!(
+            target.subscription_id,
+            SubscriptionId::new("sub1").to_string()
+        );
         assert_eq!(target.reason, "rate-limited: too many");
         assert!(
             closed_resubscribe(&closed).is_some(),
@@ -2365,16 +2370,16 @@ mod tests {
         let b = RelayUrl::parse("wss://b.example").unwrap();
         let now = Instant::now();
         let mut last_event = HashMap::new();
-        last_event.insert(a.clone(), now - DEFAULT_SILENCE_TIMEOUT - Duration::from_secs(1));
+        last_event.insert(
+            a.clone(),
+            now - DEFAULT_SILENCE_TIMEOUT - Duration::from_secs(1),
+        );
         last_event.insert(b.clone(), now);
         assert_eq!(
             first_silent_relay(&last_event, now, DEFAULT_SILENCE_TIMEOUT),
             Some(a)
         );
-        last_event.insert(
-            RelayUrl::parse("wss://a.example").unwrap(),
-            now,
-        );
+        last_event.insert(RelayUrl::parse("wss://a.example").unwrap(), now);
         assert_eq!(
             first_silent_relay(&last_event, now, DEFAULT_SILENCE_TIMEOUT),
             None
