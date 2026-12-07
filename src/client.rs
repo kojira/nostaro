@@ -103,9 +103,35 @@ pub fn global_timeline_filter(limit: usize) -> Filter {
 /// people I already follow said", which is the gap #10 exists to close.
 const _: fn(usize) -> Filter = global_timeline_filter;
 
-pub async fn fetch_timeline(client: &Client, limit: usize) -> Result<Vec<Event>> {
+/// The `created_at` bounds of a read, for paging (NIP-01 `since` / `until`, both inclusive).
+///
+/// `until` is the cursor of a newest-first listing: pass the oldest `created_at` of the
+/// previous page minus one to get the page after it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Window {
+    pub since: Option<u64>,
+    pub until: Option<u64>,
+}
+
+impl Window {
+    /// The filter with this window's bounds added (unchanged when both are unset).
+    pub fn apply(self, mut filter: Filter) -> Filter {
+        if let Some(since) = self.since {
+            filter = filter.since(Timestamp::from_secs(since));
+        }
+        if let Some(until) = self.until {
+            filter = filter.until(Timestamp::from_secs(until));
+        }
+        filter
+    }
+}
+
+pub async fn fetch_timeline(client: &Client, limit: usize, window: Window) -> Result<Vec<Event>> {
     let events = client
-        .fetch_events(global_timeline_filter(limit), Duration::from_secs(10))
+        .fetch_events(
+            window.apply(global_timeline_filter(limit)),
+            Duration::from_secs(10),
+        )
         .await?;
     let mut events: Vec<Event> = events.into_iter().collect();
     events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
@@ -125,19 +151,27 @@ pub async fn fetch_timeline_for_authors(
     client: &Client,
     authors: &[PublicKey],
     limit: usize,
+    window: Window,
 ) -> Result<Vec<Event>> {
-    let filter = timeline_filter_for_authors(authors, limit);
+    let filter = window.apply(timeline_filter_for_authors(authors, limit));
     let events = client.fetch_events(filter, Duration::from_secs(10)).await?;
     let mut events: Vec<Event> = events.into_iter().collect();
     events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
     Ok(events)
 }
 
-pub async fn search_notes(client: &Client, query: &str, limit: usize) -> Result<Vec<Event>> {
-    let filter = Filter::new()
-        .kind(Kind::TextNote)
-        .search(query)
-        .limit(limit);
+pub async fn search_notes(
+    client: &Client,
+    query: &str,
+    limit: usize,
+    window: Window,
+) -> Result<Vec<Event>> {
+    let filter = window.apply(
+        Filter::new()
+            .kind(Kind::TextNote)
+            .search(query)
+            .limit(limit),
+    );
     let events = client.fetch_events(filter, Duration::from_secs(10)).await?;
     let mut events: Vec<Event> = events.into_iter().collect();
     events.sort_by_key(|e| std::cmp::Reverse(e.created_at));
@@ -251,6 +285,37 @@ pub async fn fetch_event_by_id(client: &Client, event_id: &EventId) -> Result<Op
     let events = client.fetch_events(filter, Duration::from_secs(10)).await?;
 
     Ok(events.into_iter().next())
+}
+
+/// Fetch several events in one read (one filter with every id). Missing ids are simply absent.
+pub async fn fetch_events_by_ids(client: &Client, ids: &[EventId]) -> Result<Vec<Event>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let filter = Filter::new().ids(ids.iter().copied());
+    let events = client.fetch_events(filter, Duration::from_secs(10)).await?;
+    Ok(events.into_iter().collect())
+}
+
+/// The filter for the kind:1 replies to any of `ids` (every note with an `e` tag to them).
+pub fn replies_filter(ids: &[EventId], limit: usize) -> Filter {
+    Filter::new()
+        .kind(Kind::TextNote)
+        .events(ids.iter().copied())
+        .limit(limit)
+}
+
+/// The kind:1 replies to any of `ids`, oldest first (the order a thread is read in).
+pub async fn fetch_replies(client: &Client, ids: &[EventId], limit: usize) -> Result<Vec<Event>> {
+    if ids.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let events = client
+        .fetch_events(replies_filter(ids, limit), Duration::from_secs(10))
+        .await?;
+    let mut events: Vec<Event> = events.into_iter().collect();
+    events.sort_by_key(|e| e.created_at);
+    Ok(events)
 }
 
 pub async fn send_dm(client: &Client, receiver: PublicKey, message: &str) -> Result<()> {
@@ -442,6 +507,43 @@ mod tests {
         assert_eq!(
             serde_json::to_value(global_timeline_filter(20)).unwrap(),
             serde_json::json!({ "kinds": [1], "limit": 20 }),
+        );
+    }
+
+    /// No window, no change: the existing filters go out exactly as before.
+    #[test]
+    fn an_empty_window_leaves_the_filter_alone() {
+        assert_eq!(
+            Window::default().apply(global_timeline_filter(20)),
+            global_timeline_filter(20)
+        );
+    }
+
+    /// `--until` / `--since` become the NIP-01 `until` / `since` of the request.
+    #[test]
+    fn a_window_adds_until_and_since() {
+        let window = Window {
+            since: Some(1_700_000_000),
+            until: Some(1_700_003_600),
+        };
+        assert_eq!(
+            serde_json::to_value(window.apply(global_timeline_filter(8))).unwrap(),
+            serde_json::json!({
+                "kinds": [1],
+                "limit": 8,
+                "since": 1_700_000_000,
+                "until": 1_700_003_600,
+            }),
+        );
+    }
+
+    /// One read for the replies of every listed note: kind:1 with `#e` set to them.
+    #[test]
+    fn replies_are_kind1_notes_tagging_the_target() {
+        let id = EventId::from_hex(&"ab".repeat(32)).unwrap();
+        assert_eq!(
+            serde_json::to_value(replies_filter(&[id], 20)).unwrap(),
+            serde_json::json!({ "kinds": [1], "#e": ["ab".repeat(32)], "limit": 20 }),
         );
     }
 }

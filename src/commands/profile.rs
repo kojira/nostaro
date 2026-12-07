@@ -5,6 +5,7 @@ use crate::cache::CacheDb;
 use crate::client;
 use crate::config::NostaroConfig;
 use crate::keys;
+use crate::output;
 use crate::utils::resolve_pubkey;
 
 pub async fn show(pubkey_str: Option<&str>) -> Result<()> {
@@ -21,6 +22,21 @@ pub async fn show(pubkey_str: Option<&str>) -> Result<()> {
     println!("Fetching profile for {}...\n", npub);
 
     let metadata = client::fetch_profile(&nostr_client, &pubkey).await?;
+
+    if output::is_json() {
+        output::write_json(&profile_json(&pubkey, metadata.as_ref())?)?;
+        if let (Some(metadata), Ok(cache)) = (&metadata, CacheDb::open()) {
+            let _ = cache.store_profile(
+                &pubkey.to_hex(),
+                metadata.name.as_deref(),
+                metadata.display_name.as_deref(),
+                metadata.about.as_deref(),
+                metadata.picture.as_deref(),
+            );
+        }
+        nostr_client.disconnect().await;
+        return Ok(());
+    }
 
     if let Some(ref metadata) = metadata {
         if let Some(ref name) = metadata.name {
@@ -68,6 +84,16 @@ pub async fn show(pubkey_str: Option<&str>) -> Result<()> {
 
     nostr_client.disconnect().await;
     Ok(())
+}
+
+/// The `profile show --out-format json` document: the pubkey in hex and npub, and the kind:0
+/// fields (`metadata` is null when the user has no kind:0).
+pub fn profile_json(pubkey: &PublicKey, metadata: Option<&Metadata>) -> Result<serde_json::Value> {
+    Ok(serde_json::json!({
+        "hex": pubkey.to_hex(),
+        "npub": pubkey.to_bech32()?,
+        "metadata": metadata.map(serde_json::to_value).transpose()?,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -140,4 +166,21 @@ pub async fn set(
 
     nostr_client.disconnect().await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_json_has_ids_and_kind0_fields() {
+        let pubkey = Keys::generate().public_key();
+        let metadata = Metadata::new().name("alice").about("hi");
+        let document = profile_json(&pubkey, Some(&metadata)).unwrap();
+        assert_eq!(document["hex"], pubkey.to_hex());
+        assert_eq!(document["npub"], pubkey.to_bech32().unwrap());
+        assert_eq!(document["metadata"]["name"], "alice");
+        assert_eq!(document["metadata"]["about"], "hi");
+        assert!(profile_json(&pubkey, None).unwrap()["metadata"].is_null());
+    }
 }

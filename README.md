@@ -80,8 +80,8 @@ Following 979 user(s):
 Wrote JSON output to following.json
 ```
 
-- Supported by **`following`**, **`followers`**, **`timeline`** and **`search`**
-  — the commands that can print a lot. Any other command accepts the flag but
+- Supported by **`following`**, **`followers`**, **`timeline`**, **`search`**,
+  **`get`** and **`profile show`** — the commands that can print a lot. Any other command accepts the flag but
   has no bulk body; it says so (`No file output for this command; X was not
   written.`) instead of leaving a confusing empty file behind.
 - A supported command **overwrites** the file, and creates it even when the
@@ -105,7 +105,16 @@ JSON shapes:
 | --- | --- |
 | `following`, `followers` | `{"count": N, "users": [{"npub", "hex"}]}` |
 | `search` | `{"count": N, "events": [<nostr event>]}` |
-| `timeline`, `timeline --global` | `{"count": N, "notes": [{"event", "following", "is_self", "reactions"}]}` |
+| `timeline` (every scope) | `{"count": N, "notes": [{"event", "following", "is_self", "reactions"}]}` |
+| `get` | `{"count": N, "events": [<nostr event>], "missing": [hex]}`, plus `refs` / `ancestors` / `replies` when asked |
+| `profile show` | `{"hex", "npub", "metadata": <kind:0 fields> \| null}` |
+
+`timeline`, `search` and `get` add `"profiles": {hex: {"name", "display_name"}}`
+with `--with-names` and `"counts": {hex: {"replies", "reposts", "reactions"}}`
+with `--with-counts`; each is one batched relay read, whatever the number of
+notes. `get --with-refs` adds `"refs": [{"of", "role", "id", "event"}]`, where
+`role` is `parent` / `root` (NIP-10) or `quote` (`q` tags and `nostr:note1…` /
+`nostr:nevent1…` in the content), and `event` is the fetched note or null.
 
 `timeline` and `timeline --global` render through the same code, so the document
 is the same either way — a caller does not have to branch on which one it ran.
@@ -146,8 +155,23 @@ nostaro timeline --global
 nostaro timeline --global --limit 50
 nostaro timeline --global --limit 200 --out global.json --out-format json
 
-# Search notes (NIP-50)
+# One user's notes (npub, nprofile or hex), newest first
+nostaro timeline --author npub1... --limit 8
+
+# Only the people you follow, no relay-wide top-up
+nostaro timeline --follows-only
+
+# Page any listing: --until is the oldest created_at of the previous page minus one
+nostaro timeline --author npub1... --limit 8 --until 1700000000
+
+# Search notes (NIP-50). Only relays that implement NIP-50 answer; --relay picks them
 nostaro search "rust nostr" --limit 10
+nostaro search "rust nostr" --relay wss://search.example --until 1700000000
+
+# Get notes (hex, note1, nevent1, nostr: URIs), with what they point at
+nostaro get note1... nevent1... --with-refs --out get.json --out-format json
+# A thread: the parent chain (up to 20) and the replies of the first note
+nostaro get note1... --ancestors 10 --replies 20 --out thread.json --out-format json
 ```
 
 `--with-reactions` shows reactions with reactor names read from the local cache —
