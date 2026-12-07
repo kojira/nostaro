@@ -12,7 +12,7 @@ struct Cli {
 
     /// Write the bulk output to this file (overwriting it) instead of stdout;
     /// stdout then keeps only the summary. Supported by: following, followers,
-    /// timeline, search
+    /// timeline, search, get, profile show
     #[arg(long, global = true)]
     out: Option<PathBuf>,
 
@@ -66,7 +66,7 @@ enum Commands {
         note_id: String,
     },
 
-    /// View your timeline (--global for the relay-wide feed)
+    /// View your timeline (--global for the relay-wide feed, --author for one user's notes)
     Timeline {
         /// Maximum number of notes to fetch
         #[arg(short, long, default_value_t = 20)]
@@ -76,8 +76,19 @@ enum Commands {
         with_reactions: bool,
         /// Fetch the newest kind:1 from the relays without filtering by author,
         /// instead of the notes of the people you follow
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["author", "follows_only"])]
         global: bool,
+        /// Only the notes of this user (npub, nprofile or hex), newest first
+        #[arg(long, conflicts_with = "follows_only")]
+        author: Option<String>,
+        /// Only the people you follow (and you): no top-up from the relay-wide feed,
+        /// newest first. Use this view to page with --until
+        #[arg(long)]
+        follows_only: bool,
+        #[command(flatten)]
+        window: WindowArgs,
+        #[command(flatten)]
+        extras: ExtrasArgs,
     },
 
     /// Search notes (NIP-50)
@@ -87,6 +98,14 @@ enum Commands {
         /// Maximum number of results
         #[arg(short, long, default_value_t = 20)]
         limit: usize,
+        /// Ask these relays instead of the config's (repeatable). NIP-50 search is only
+        /// answered by relays that implement it
+        #[arg(long = "relay", value_name = "URL")]
+        relays: Vec<String>,
+        #[command(flatten)]
+        window: WindowArgs,
+        #[command(flatten)]
+        extras: ExtrasArgs,
     },
 
     /// View or set a Nostr profile
@@ -283,10 +302,25 @@ enum Commands {
         entity: String,
     },
 
-    /// Get an event by ID, note1, or nevent1
+    /// Get events by ID, note1, or nevent1 (several in one read)
     Get {
-        /// Event ID, note1, or nevent1 bech32 string
-        event_id: String,
+        /// Event IDs: hex, note1, nevent1, or nostr: URIs of those
+        #[arg(required = true)]
+        event_ids: Vec<String>,
+        /// With --out-format json: also fetch each event's reply parent, thread root and
+        /// quoted notes (q tags and nostr:note/nevent in the content) as "refs"
+        #[arg(long)]
+        with_refs: bool,
+        /// With --out-format json: walk the reply-parent chain of the first event, up to
+        /// this many notes (max 20), as "ancestors" (root-most first)
+        #[arg(long, default_value_t = 0)]
+        ancestors: usize,
+        /// With --out-format json: also fetch up to this many kind:1 replies to the first
+        /// event as "replies" (oldest first)
+        #[arg(long, default_value_t = 0)]
+        replies: usize,
+        #[command(flatten)]
+        extras: ExtrasArgs,
     },
 
     /// Search for a vanity npub with a given prefix (omit for an immediate random key)
@@ -304,6 +338,47 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+}
+
+/// `created_at` bounds for paging a newest-first listing.
+#[derive(clap::Args, Debug, Clone, Copy, Default)]
+struct WindowArgs {
+    /// Only notes created at or before this unix time (the cursor of the next page: the
+    /// oldest created_at of the previous page minus one)
+    #[arg(long)]
+    until: Option<u64>,
+    /// Only notes created at or after this unix time
+    #[arg(long)]
+    since: Option<u64>,
+}
+
+impl From<WindowArgs> for nostaro::client::Window {
+    fn from(args: WindowArgs) -> Self {
+        Self {
+            since: args.since,
+            until: args.until,
+        }
+    }
+}
+
+/// Extras added to the `--out-format json` document, one relay read each.
+#[derive(clap::Args, Debug, Clone, Copy, Default)]
+struct ExtrasArgs {
+    /// With --out-format json: add "profiles" (name / display_name per author hex)
+    #[arg(long)]
+    with_names: bool,
+    /// With --out-format json: add "counts" (replies / reposts / reactions per note hex)
+    #[arg(long)]
+    with_counts: bool,
+}
+
+impl From<ExtrasArgs> for nostaro::read_extras::Extras {
+    fn from(args: ExtrasArgs) -> Self {
+        Self {
+            names: args.with_names,
+            counts: args.with_counts,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -434,7 +509,7 @@ enum RelayAction {
 }
 
 /// The commands that can produce an `--out-format json` document.
-const JSON_OUT_COMMANDS: &str = "following, followers, timeline, search";
+const JSON_OUT_COMMANDS: &str = "following, followers, timeline, search, get, profile show";
 
 impl Commands {
     /// Whether this command writes a JSON body.
@@ -449,6 +524,10 @@ impl Commands {
                 | Commands::Followers { .. }
                 | Commands::Timeline { .. }
                 | Commands::Search { .. }
+                | Commands::Get { .. }
+                | Commands::Profile {
+                    action: ProfileAction::Show { .. }
+                }
         )
     }
 }
@@ -507,17 +586,36 @@ async fn dispatch(command: Commands) -> anyhow::Result<()> {
             limit,
             with_reactions,
             global,
+            author,
+            follows_only,
+            window,
+            extras,
         } => {
-            // The flag is a bool on the command line; past this point it is a
-            // scope, so it can no longer be confused with `with_reactions`.
-            let scope = if global {
-                commands::timeline::TimelineScope::Global
-            } else {
-                commands::timeline::TimelineScope::Following
+            use commands::timeline::{TimelineOptions, TimelineScope};
+            // The flags are bools on the command line; past this point they are a
+            // scope, so they can no longer be confused with `with_reactions`.
+            let scope = match (global, author, follows_only) {
+                (true, _, _) => TimelineScope::Global,
+                (_, Some(author), _) => {
+                    TimelineScope::Author(nostaro::utils::resolve_pubkey(&author)?)
+                }
+                (_, None, true) => TimelineScope::FollowsOnly,
+                (_, None, false) => TimelineScope::Following,
             };
-            commands::timeline::run(limit, with_reactions, scope).await?
+            let options = TimelineOptions {
+                with_reactions,
+                window: window.into(),
+                extras: extras.into(),
+            };
+            commands::timeline::run(limit, scope, options).await?
         }
-        Commands::Search { query, limit } => commands::search::run(&query, limit).await?,
+        Commands::Search {
+            query,
+            limit,
+            relays,
+            window,
+            extras,
+        } => commands::search::run(&query, limit, &relays, window.into(), extras.into()).await?,
         Commands::Profile { action } => match action {
             ProfileAction::Show { pubkey } => commands::profile::show(pubkey.as_deref()).await?,
             ProfileAction::Set {
@@ -648,7 +746,21 @@ async fn dispatch(command: Commands) -> anyhow::Result<()> {
             .await?
         }
         Commands::Decode { entity } => commands::decode::run(&entity)?,
-        Commands::Get { event_id } => commands::get::run(&event_id).await?,
+        Commands::Get {
+            event_ids,
+            with_refs,
+            ancestors,
+            replies,
+            extras,
+        } => {
+            let options = commands::get::GetOptions {
+                with_refs,
+                ancestors,
+                replies,
+                extras: extras.into(),
+            };
+            commands::get::run(&event_ids, options).await?
+        }
         Commands::Vanity {
             prefix,
             prefix_flag,
@@ -664,415 +776,5 @@ async fn dispatch(command: Commands) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `Cli` is not `Debug` (clap does not require it), so `expect_err` is out.
-    fn parse_error(args: &[&str]) -> clap::Error {
-        use clap::Parser;
-        match Cli::try_parse_from(args.iter().copied()) {
-            Ok(_) => panic!("expected a parse error for {:?}", args),
-            Err(err) => err,
-        }
-    }
-
-    #[test]
-    fn test_kind_delimiter_parsing() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from([
-            "nostaro",
-            "watch",
-            "--webhook",
-            "http://example.com",
-            "--kind",
-            "1,9735,7",
-        ])
-        .unwrap();
-        if let Commands::Watch { kinds, .. } = cli.command {
-            assert_eq!(kinds, vec![1u16, 9735u16, 7u16]);
-        } else {
-            panic!("wrong command");
-        }
-    }
-
-    #[test]
-    fn test_no_mention_only_turns_the_p_tag_condition_off() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["nostaro", "watch", "--json", "--no-mention-only"]).unwrap();
-        if let Commands::Watch {
-            mention_only,
-            no_mention_only,
-            ..
-        } = cli.command
-        {
-            // `mention_only` keeps its default; what `run` is given is the shared
-            // derivation, which must come out false.
-            assert!(no_mention_only);
-            assert!(
-                !commands::watch::effective_mention_only(mention_only, no_mention_only),
-                "--no-mention-only must turn the p-tag condition off"
-            );
-        } else {
-            panic!("wrong command");
-        }
-    }
-
-    #[test]
-    fn test_mention_only_defaults_on() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["nostaro", "watch", "--json"]).unwrap();
-        if let Commands::Watch {
-            mention_only,
-            no_mention_only,
-            ..
-        } = cli.command
-        {
-            assert!(
-                commands::watch::effective_mention_only(mention_only, no_mention_only),
-                "the p-tag condition is on by default"
-            );
-        } else {
-            panic!("wrong command");
-        }
-    }
-
-    #[test]
-    fn test_mention_only_and_no_mention_only_conflict() {
-        use clap::Parser;
-        let parsed = Cli::try_parse_from([
-            "nostaro",
-            "watch",
-            "--json",
-            "--mention-only",
-            "--no-mention-only",
-        ]);
-        let err = match parsed {
-            Ok(_) => panic!("contradictory flags must be rejected"),
-            Err(e) => e,
-        };
-        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
-    }
-
-    #[test]
-    fn test_match_mode_defaults_to_any() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["nostaro", "watch", "--json"]).unwrap();
-        if let Commands::Watch { match_mode, .. } = cli.command {
-            assert_eq!(match_mode, commands::watch::MatchMode::Any);
-        } else {
-            panic!("wrong command");
-        }
-    }
-
-    #[test]
-    fn test_match_mode_all_is_accepted() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["nostaro", "watch", "--json", "--match", "all"]).unwrap();
-        if let Commands::Watch { match_mode, .. } = cli.command {
-            assert_eq!(match_mode, commands::watch::MatchMode::All);
-        } else {
-            panic!("wrong command");
-        }
-    }
-
-    #[test]
-    fn test_silence_timeout_defaults_to_15_minutes() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["nostaro", "watch", "--json"]).unwrap();
-        if let Commands::Watch {
-            silence_timeout, ..
-        } = cli.command
-        {
-            assert_eq!(
-                silence_timeout,
-                commands::watch::DEFAULT_SILENCE_TIMEOUT_MINS
-            );
-        } else {
-            panic!("wrong command");
-        }
-    }
-
-    #[test]
-    fn test_silence_timeout_is_accepted() {
-        use clap::Parser;
-        let cli =
-            Cli::try_parse_from(["nostaro", "watch", "--json", "--silence-timeout", "30"]).unwrap();
-        if let Commands::Watch {
-            silence_timeout, ..
-        } = cli.command
-        {
-            assert_eq!(silence_timeout, 30);
-        } else {
-            panic!("wrong command");
-        }
-    }
-
-    #[test]
-    fn test_event_file_replaces_the_inline_flags() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["nostaro", "event", "--file", "/tmp/event.json"]).unwrap();
-        match cli.command {
-            Commands::Event {
-                kind,
-                tag,
-                content,
-                file,
-            } => {
-                // --kind is not required once --file is given.
-                assert_eq!(kind, None);
-                assert!(tag.is_empty());
-                assert_eq!(content, None);
-                assert_eq!(file, Some(PathBuf::from("/tmp/event.json")));
-            }
-            _ => panic!("wrong command"),
-        }
-    }
-
-    #[test]
-    fn test_event_inline_flags_still_parse() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from([
-            "nostaro",
-            "event",
-            "--kind",
-            "1",
-            "--tag",
-            "t,nostr",
-            "--content",
-            "hi",
-        ])
-        .unwrap();
-        match cli.command {
-            Commands::Event {
-                kind,
-                tag,
-                content,
-                file,
-            } => {
-                assert_eq!(kind, Some(1));
-                assert_eq!(tag, vec!["t,nostr".to_string()]);
-                assert_eq!(content.as_deref(), Some("hi"));
-                assert_eq!(file, None);
-            }
-            _ => panic!("wrong command"),
-        }
-    }
-
-    #[test]
-    fn test_event_file_conflicts_with_inline_flags() {
-        for extra in [["--kind", "1"], ["--tag", "t,nostr"], ["--content", "hi"]] {
-            let mut args = vec!["nostaro", "event", "--file", "/tmp/event.json"];
-            args.extend_from_slice(&extra);
-            assert_eq!(
-                parse_error(&args).kind(),
-                clap::error::ErrorKind::ArgumentConflict,
-                "--file must not be combined with {:?}",
-                extra
-            );
-        }
-    }
-
-    #[test]
-    fn test_event_without_kind_or_file_is_rejected() {
-        assert_eq!(
-            parse_error(&["nostaro", "event"]).kind(),
-            clap::error::ErrorKind::MissingRequiredArgument
-        );
-    }
-
-    #[test]
-    fn test_out_is_global_and_defaults_to_stdout() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["nostaro", "following"]).unwrap();
-        assert_eq!(cli.out, None);
-        assert_eq!(cli.out_format, None);
-
-        let cli = Cli::try_parse_from([
-            "nostaro",
-            "following",
-            "--out",
-            "/tmp/following.json",
-            "--out-format",
-            "json",
-        ])
-        .unwrap();
-        assert_eq!(cli.out, Some(PathBuf::from("/tmp/following.json")));
-        assert_eq!(cli.out_format, Some(OutFormat::Json));
-    }
-
-    #[test]
-    fn test_json_out_is_gated_to_the_commands_that_produce_it() {
-        use clap::Parser;
-        let supported: [&[&str]; 5] = [
-            &["nostaro", "following"],
-            &["nostaro", "followers"],
-            &["nostaro", "timeline"],
-            // The global feed is the bulkiest read of the lot, so it has to be
-            // able to leave stdout. It rides on Timeline, so the pre-dispatch
-            // gate already covers it — this pins that it stays covered.
-            &["nostaro", "timeline", "--global"],
-            &["nostaro", "search", "query"],
-        ];
-        for args in supported {
-            let cli = Cli::try_parse_from(args.iter().copied()).unwrap();
-            assert!(cli.command.writes_json_body(), "{:?}", args);
-        }
-
-        // Publishing commands must be refused *before* they run, otherwise the
-        // event goes out and the process still exits non-zero.
-        let unsupported: [&[&str]; 4] = [
-            &["nostaro", "post", "hi"],
-            &["nostaro", "event", "--file", "/tmp/event.json"],
-            &["nostaro", "follow", "npub1abc"],
-            &["nostaro", "pubkey"],
-        ];
-        for args in unsupported {
-            let cli = Cli::try_parse_from(args.iter().copied()).unwrap();
-            assert!(!cli.command.writes_json_body(), "{:?}", args);
-        }
-    }
-
-    /// `timeline` without `--global` is the follow-based view it has always
-    /// been; the global feed is opt-in.
-    #[test]
-    fn test_timeline_is_follow_based_unless_global_is_asked_for() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["nostaro", "timeline"]).unwrap();
-        match cli.command {
-            Commands::Timeline {
-                limit,
-                with_reactions,
-                global,
-            } => {
-                assert_eq!(limit, 20);
-                assert!(!with_reactions);
-                assert!(!global, "timeline defaults to your follow set");
-            }
-            _ => panic!("wrong command"),
-        }
-    }
-
-    /// `--limit` means the same thing with and without `--global`: no separate
-    /// default, no cap of its own.
-    #[test]
-    fn test_timeline_global_takes_the_same_limit() {
-        use clap::Parser;
-        for (args, expected) in [
-            (vec!["nostaro", "timeline", "--global"], 20usize),
-            (vec!["nostaro", "timeline", "--global", "-l", "50"], 50),
-            (
-                vec!["nostaro", "timeline", "--global", "--limit", "500"],
-                500,
-            ),
-        ] {
-            let cli = Cli::try_parse_from(args.iter().copied()).unwrap();
-            match cli.command {
-                Commands::Timeline { limit, global, .. } => {
-                    assert!(global, "{:?}", args);
-                    assert_eq!(limit, expected, "{:?}", args);
-                }
-                _ => panic!("wrong command"),
-            }
-        }
-    }
-
-    #[test]
-    fn test_out_format_requires_out() {
-        // --out-format alone would silently do nothing, so it is rejected.
-        assert_eq!(
-            parse_error(&["nostaro", "following", "--out-format", "json"]).kind(),
-            clap::error::ErrorKind::MissingRequiredArgument
-        );
-    }
-
-    /// Issue #18: `post`/`reply` take an opt-in `--json` flag; it defaults off so
-    /// the existing text output is untouched.
-    #[test]
-    fn test_post_and_reply_accept_json_flag() {
-        use clap::Parser;
-
-        let cli = Cli::try_parse_from(["nostaro", "post", "hi", "--json"]).unwrap();
-        match cli.command {
-            Commands::Post { json, .. } => assert!(json, "--json must set the flag"),
-            _ => panic!("wrong command"),
-        }
-
-        let cli = Cli::try_parse_from(["nostaro", "reply", "note1abc", "hi", "--json"]).unwrap();
-        match cli.command {
-            Commands::Reply { json, .. } => assert!(json, "--json must set the flag"),
-            _ => panic!("wrong command"),
-        }
-
-        // Default off: the flag is opt-in, so plain `post`/`reply` are unchanged.
-        let cli = Cli::try_parse_from(["nostaro", "post", "hi"]).unwrap();
-        match cli.command {
-            Commands::Post { json, .. } => assert!(!json, "--json defaults off"),
-            _ => panic!("wrong command"),
-        }
-        let cli = Cli::try_parse_from(["nostaro", "reply", "note1abc", "hi"]).unwrap();
-        match cli.command {
-            Commands::Reply { json, .. } => assert!(!json, "--json defaults off"),
-            _ => panic!("wrong command"),
-        }
-    }
-
-    #[test]
-    fn test_vanity_positional_prefix() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["nostaro", "vanity", "abc"]).unwrap();
-        match cli.command {
-            Commands::Vanity {
-                prefix,
-                prefix_flag,
-                json,
-                ..
-            } => {
-                assert_eq!(prefix.as_deref(), Some("abc"));
-                assert_eq!(prefix_flag, None);
-                assert!(!json);
-            }
-            _ => panic!("wrong command"),
-        }
-    }
-
-    #[test]
-    fn test_vanity_json_prefix_flag_no_positional() {
-        use clap::Parser;
-        let cli = Cli::try_parse_from(["nostaro", "vanity", "--json", "--prefix=abc"]).unwrap();
-        match cli.command {
-            Commands::Vanity {
-                prefix,
-                prefix_flag,
-                json,
-                ..
-            } => {
-                assert_eq!(prefix, None);
-                assert_eq!(prefix_flag.as_deref(), Some("abc"));
-                assert!(json);
-            }
-            _ => panic!("wrong command"),
-        }
-    }
-
-    #[test]
-    fn test_vanity_no_prefix_at_all_is_valid() {
-        use clap::Parser;
-        // Omitting the prefix entirely must parse successfully (empty prefix means
-        // "return a random key immediately"), not error out like the old required
-        // positional argument did.
-        let cli = Cli::try_parse_from(["nostaro", "vanity", "--json"]).unwrap();
-        match cli.command {
-            Commands::Vanity {
-                prefix,
-                prefix_flag,
-                json,
-                ..
-            } => {
-                assert_eq!(prefix, None);
-                assert_eq!(prefix_flag, None);
-                assert!(json);
-            }
-            _ => panic!("wrong command"),
-        }
-    }
-}
+#[path = "main_tests.rs"]
+mod tests;

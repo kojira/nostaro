@@ -5,11 +5,12 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use crate::cache::CacheDb;
-use crate::client;
+use crate::client::{self, Window};
 use crate::config::NostaroConfig;
 use crate::keys;
 use crate::outln;
 use crate::output;
+use crate::read_extras::{self, profile_batch_filter, Extras};
 
 /// Resolve who reacted: the npub, the cached display name (if any) and whether
 /// it is the local user. Reactions by the local user are never name-resolved,
@@ -73,40 +74,9 @@ async fn fetch_reactions(
     Ok(reactions_by_event)
 }
 
-/// One filter for *all* the missing profiles: kind:0 with every pubkey in a
-/// single `authors` list, i.e. a shape a single read can be assembled from, no
-/// matter how many people are involved.
-///
-/// Pure — it takes pubkeys and builds a filter, it talks to no relay.
-fn profile_batch_filter(pubkeys: Vec<PublicKey>) -> Filter {
-    Filter::new()
-        .kind(Kind::Metadata)
-        .authors(pubkeys)
-        .limit(500)
-}
-
-/// Pins the *argument type* — a filter is built from a whole list of pubkeys,
-/// not from one. Narrowing this to a single `PublicKey` stops the line
-/// compiling.
-///
-/// That is all it does. It does **not** guarantee the number of round trips:
-/// `profile_batch_filter` is pure, so nothing stops a caller from looping over
-/// it a pubkey at a time. The one-read property lives in
-/// `fetch_and_cache_profiles`, which calls `fetch_events` never more than once
-/// — and not at all when the cache already has everyone — and is held by
-/// review rather than by the type system.
-///
-/// Contrast `follow.rs`'s `describe`: the difference is *granularity*, not
-/// purity (both functions are pure). `describe` is the whole step from pubkeys
-/// to output, and `Entry` has no name field, so a caller that read kind:0
-/// anyway would have nowhere to put the result — the shape rules the read out
-/// end to end. This function is only the filter-building part of a fetch whose
-/// `async fn` one level up does hold a `&Client`; it can rule nothing out
-/// beyond its own signature.
-///
-/// Keep the batch shape anyway: on a global timeline the reactors are
-/// strangers, so *every* one of them misses the cache, and a per-reactor lookup
-/// is the 979 round trips #8/#9 removed.
+/// The kind:0 batch filter is shared with the other readers (see [`crate::read_extras`]).
+/// Keep the batch shape: on a global timeline the reactors are strangers, so *every* one of
+/// them misses the cache, and a per-reactor lookup is the 979 round trips #8/#9 removed.
 const _: fn(Vec<PublicKey>) -> Filter = profile_batch_filter;
 
 async fn fetch_and_cache_profiles(
@@ -202,17 +172,19 @@ async fn fetch_following(
     nostr_client: &Client,
     authors: &[PublicKey],
     limit: usize,
+    window: Window,
+    top_up: bool,
 ) -> Result<Vec<Event>> {
     let mut all_events = Vec::new();
 
     if !authors.is_empty() {
         let followed_events =
-            client::fetch_timeline_for_authors(nostr_client, authors, limit).await?;
+            client::fetch_timeline_for_authors(nostr_client, authors, limit, window).await?;
         all_events.extend(followed_events);
     }
 
-    if all_events.len() < limit {
-        let global_events = client::fetch_timeline(nostr_client, limit).await?;
+    if top_up && all_events.len() < limit {
+        let global_events = client::fetch_timeline(nostr_client, limit, window).await?;
         let seen: HashSet<EventId> = all_events.iter().map(|e| e.id).collect();
         for event in global_events {
             if !seen.contains(&event.id) {
@@ -239,6 +211,19 @@ pub enum TimelineScope {
     Following,
     /// The relay's newest kind:1, whoever wrote them.
     Global,
+    /// The people you follow (plus you) and nobody else: no top-up from the relay, newest
+    /// first. The view to page through with `--until`, since every page is the same set.
+    FollowsOnly,
+    /// The kind:1 of one author, newest first.
+    Author(PublicKey),
+}
+
+/// What `timeline` reads and adds, besides the feed itself.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TimelineOptions {
+    pub with_reactions: bool,
+    pub window: Window,
+    pub extras: Extras,
 }
 
 /// [`TimelineScope::Global`] swaps the author filter off — `timeline` stays the
@@ -246,14 +231,20 @@ pub enum TimelineScope {
 /// relay right now, whoever wrote it". Everything after the fetch (caching,
 /// reactions, rendering, the JSON document) is shared, so the two views cannot
 /// drift apart.
-pub async fn run(limit: usize, with_reactions: bool, scope: TimelineScope) -> Result<()> {
+pub async fn run(limit: usize, scope: TimelineScope, options: TimelineOptions) -> Result<()> {
+    let with_reactions = options.with_reactions;
     let config = NostaroConfig::load()?;
     let keys = keys::keys_from_config(&config)?;
     let nostr_client = client::create_client(&keys, &config).await?;
 
     match scope {
         TimelineScope::Global => println!("Fetching global timeline...\n"),
-        TimelineScope::Following => println!("Fetching timeline...\n"),
+        TimelineScope::Following | TimelineScope::FollowsOnly => {
+            println!("Fetching timeline...\n")
+        }
+        TimelineScope::Author(author) => {
+            println!("Fetching notes by {}...\n", author.to_bech32()?)
+        }
     }
 
     // Read once in both modes. This is a single kind:3 — constant in the number
@@ -265,11 +256,18 @@ pub async fn run(limit: usize, with_reactions: bool, scope: TimelineScope) -> Re
     let mut all_events = match scope {
         // One author-less filter, so the cost does not grow with the size of
         // the follow set.
-        TimelineScope::Global => client::fetch_timeline(&nostr_client, limit).await?,
-        TimelineScope::Following => {
+        TimelineScope::Global => {
+            client::fetch_timeline(&nostr_client, limit, options.window).await?
+        }
+        TimelineScope::Following | TimelineScope::FollowsOnly => {
             let mut authors = contacts.clone();
             authors.push(keys.public_key());
-            fetch_following(&nostr_client, &authors, limit).await?
+            let top_up = scope == TimelineScope::Following;
+            fetch_following(&nostr_client, &authors, limit, options.window, top_up).await?
+        }
+        TimelineScope::Author(author) => {
+            client::fetch_timeline_for_authors(&nostr_client, &[author], limit, options.window)
+                .await?
         }
     };
 
@@ -279,7 +277,7 @@ pub async fn run(limit: usize, with_reactions: bool, scope: TimelineScope) -> Re
         // nothing — it is here to say, at the point where the follow-based
         // branch applies its ordering, that the global branch deliberately does
         // not go through that comparator.
-        TimelineScope::Global => {
+        TimelineScope::Global | TimelineScope::FollowsOnly | TimelineScope::Author(_) => {
             all_events.sort_by_key(|event| std::cmp::Reverse(event.created_at))
         }
         TimelineScope::Following => all_events.sort_by(|a, b| {
@@ -343,13 +341,16 @@ pub async fn run(limit: usize, with_reactions: bool, scope: TimelineScope) -> Re
     let own_pubkey = keys.public_key();
 
     if output::is_json() {
-        output::write_json(&to_json(
+        let mut document = to_json(
             &all_events,
             &following_set,
             own_pubkey,
             &reactions_by_event,
             cache.as_ref(),
-        )?)?;
+        )?;
+        let notes: Vec<&Event> = all_events.iter().collect();
+        read_extras::add_to(&nostr_client, &mut document, &notes, options.extras).await?;
+        output::write_json(&document)?;
 
         if !all_events.is_empty() {
             println!("\nShowing {} note(s).", all_events.len());

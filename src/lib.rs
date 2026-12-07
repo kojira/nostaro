@@ -4,5 +4,7 @@ pub mod commands;
 pub mod config;
 pub mod keys;
 pub mod output;
+pub mod read_extras;
+pub mod refs;
 pub mod reply_tags;
 pub mod utils;
