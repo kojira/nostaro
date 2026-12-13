@@ -345,10 +345,15 @@ nostaro watch --json --keyword nostr
 - `--match any` (**default**): keep an event satisfying **at least one** condition.
 - `--match all`: keep only events satisfying **every** configured condition.
 - With no condition configured (`--no-mention-only` and nothing else) every event of the
-  watched kinds is kept. `--kind` selects the kinds; the default is kind:1 + kind:7.
+  watched kinds is kept. `--kind` selects the kinds; the default is kind:1 + kind:7 + kind:42
+  (NIP-28 public chat). Keywords are matched against kind:1 and kind:42 by default.
 
 **Features:**
 - Detects mentions, replies, reactions (kind:7), and reposts (kind:6)
+- Watches NIP-28 public chat (kind:42). In `--json` mode a kind:42 line carries
+  `"channel": {"id": <channel hex>, "name": <room name>}` (the name is omitted when the
+  channel's kind:40 cannot be fetched). `nostaro reply` to a kind:42 posts a kind:42 into the
+  same room instead of a kind:1 note.
 - Reaction notifications include the original post as a quote
 - Uses kind:0 profile metadata (icon, display name) for webhook avatar
 - Runs continuously — ideal for background monitoring
