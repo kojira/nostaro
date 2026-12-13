@@ -72,11 +72,17 @@ pub async fn post_note(client: &Client, content: &str) -> Result<EventId> {
     Ok(*output.id())
 }
 
-/// Publish a reply (kind:1 with NIP-10 e/p tags, see [`crate::reply_tags`]) and return the
-/// id of the new event. See [`post_note`] for why the id is returned.
+/// Publish a reply and return the id of the new event. See [`post_note`] for why the id is
+/// returned. A NIP-28 public chat message (kind:42) is answered with a kind:42 in the same
+/// channel (see [`crate::channel_chat`]); anything else gets a kind:1 with NIP-10 e/p tags
+/// (see [`crate::reply_tags`]).
 pub async fn reply_note(client: &Client, reply_to: &Event, content: &str) -> Result<EventId> {
-    let tags = crate::reply_tags::reply_tags(reply_to)?;
-    let builder = EventBuilder::text_note(content).tags(tags);
+    let builder = if reply_to.kind == Kind::ChannelMessage {
+        EventBuilder::new(Kind::ChannelMessage, content)
+            .tags(crate::channel_chat::channel_reply_tags(reply_to)?)
+    } else {
+        EventBuilder::text_note(content).tags(crate::reply_tags::reply_tags(reply_to)?)
+    };
     let output = publish(client, builder).await?;
     Ok(*output.id())
 }

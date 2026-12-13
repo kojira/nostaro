@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod channel_chat;
 pub mod client;
 pub mod commands;
 pub mod config;

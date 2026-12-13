@@ -21,6 +21,7 @@ const MAX_SEEN_EVENTS: usize = 1000;
 /// 10s default used elsewhere) so one slow/unresponsive relay can't stall the whole
 /// real-time event stream; author_name is optional in the output schema.
 const AUTHOR_NAME_FETCH_TIMEOUT: Duration = Duration::from_secs(3);
+const CHANNEL_NAME_FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Tracks recently-seen event IDs to drop duplicates/replays, and rejects events older
 /// than `MAX_EVENT_AGE_SECS` (relays sometimes replay old events on resubscribe).
@@ -222,8 +223,8 @@ struct WatchFilter {
     target_pubkey: PublicKey,
     /// Our own pubkey, so we never echo our own posts back at ourselves.
     own_pubkey: PublicKey,
-    /// Kinds to subscribe to. `--kind` when given, otherwise kind:1 + kind:7 so mentions,
-    /// replies and reactions all arrive.
+    /// Kinds to subscribe to. `--kind` when given, otherwise kind:1 + kind:7 + kind:42 so
+    /// mentions, replies, reactions and public chat messages all arrive.
     kinds: Vec<Kind>,
     /// Kinds the keyword condition applies to. Explicit `--kind`s are taken at face
     /// value; with the implicit default we only match keywords against kind:1, because
@@ -271,7 +272,10 @@ fn build_watch_filter(
     only_follows: bool,
 ) -> WatchFilter {
     let (kinds, keyword_kinds) = if extra_kinds.is_empty() {
-        (vec![Kind::TextNote, Kind::Reaction], vec![Kind::TextNote])
+        (
+            vec![Kind::TextNote, Kind::Reaction, Kind::ChannelMessage],
+            vec![Kind::TextNote, Kind::ChannelMessage],
+        )
     } else {
         let kinds: Vec<Kind> = extra_kinds.iter().map(|&k| Kind::from(k)).collect();
         (kinds.clone(), kinds)
@@ -1186,6 +1190,20 @@ struct JsonEvent {
     kind: u16,
     content: String,
     tags: Tags,
+    /// The NIP-28 public chat a kind:42 was posted in, so consumers can tell it apart from a
+    /// kind:1 note and reply in the room. Absent for every other kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channel: Option<JsonChannel>,
+}
+
+#[derive(Serialize)]
+struct JsonChannel {
+    /// The channel (kind:40 event id), hex.
+    id: String,
+    /// Room name (kind:40, overridden by the creator's newest kind:41). Absent when the
+    /// creation event could not be fetched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
 }
 
 /// Prints the active filter on stdout (webhook mode). The `--json` path prints the same
@@ -1257,6 +1275,7 @@ async fn watch_json(
 
     let mut dedup = EventDeduplicator::new();
     let mut author_name_cache: HashMap<PublicKey, Option<String>> = HashMap::new();
+    let mut channel_name_cache: HashMap<EventId, Option<String>> = HashMap::new();
 
     let mut last_event = seed_last_event(nostr_client).await;
     let mut notifications = nostr_client.notifications();
@@ -1329,7 +1348,14 @@ async fn watch_json(
                     continue;
                 }
 
-                match build_json_event(nostr_client, &event, &mut author_name_cache).await {
+                match build_json_event(
+                    nostr_client,
+                    &event,
+                    &mut author_name_cache,
+                    &mut channel_name_cache,
+                )
+                .await
+                {
                     Ok(line) => println!("{}", line),
                     Err(e) => eprintln!("Failed to serialize event {}: {}", event.id, e),
                 }
@@ -1342,8 +1368,35 @@ async fn build_json_event(
     nostr_client: &Client,
     event: &Event,
     author_name_cache: &mut HashMap<PublicKey, Option<String>>,
+    channel_name_cache: &mut HashMap<EventId, Option<String>>,
 ) -> Result<String> {
     let author_name = get_author_name(nostr_client, &event.pubkey, author_name_cache).await;
+    let channel = match crate::channel_chat::channel_of(event) {
+        Some(id) => {
+            let name = match channel_name_cache.get(&id) {
+                Some(name) => name.clone(),
+                None => {
+                    let name = crate::channel_chat::channel_name(
+                        nostr_client,
+                        &id,
+                        CHANNEL_NAME_FETCH_TIMEOUT,
+                    )
+                    .await;
+                    // Only remember a found name: a relay that was slow once should not
+                    // leave the room nameless for the rest of the session.
+                    if name.is_some() {
+                        channel_name_cache.insert(id, name.clone());
+                    }
+                    name
+                }
+            };
+            Some(JsonChannel {
+                id: id.to_hex(),
+                name,
+            })
+        }
+        None => None,
+    };
 
     let json_event = JsonEvent {
         id: event.id.to_hex(),
@@ -1355,6 +1408,7 @@ async fn build_json_event(
         kind: event.kind.as_u16(),
         content: event.content.clone(),
         tags: event.tags.clone(),
+        channel,
     };
 
     Ok(serde_json::to_string(&json_event)?)
@@ -1573,13 +1627,19 @@ mod tests {
     // --- kinds ---------------------------------------------------------------
 
     #[test]
-    fn default_kinds_cover_notes_and_reactions() {
+    fn default_kinds_cover_notes_reactions_and_public_chat() {
         let me = Keys::generate().public_key();
         let filter = Args::new(me).build();
-        assert_eq!(filter.kinds, vec![Kind::TextNote, Kind::Reaction]);
-        // ...but keywords are only matched against kind:1 by default: the content of a
-        // reaction is an emoji.
-        assert_eq!(filter.keyword_kinds, vec![Kind::TextNote]);
+        assert_eq!(
+            filter.kinds,
+            vec![Kind::TextNote, Kind::Reaction, Kind::ChannelMessage]
+        );
+        // ...but keywords are only matched against prose: kind:1 and kind:42 (public chat).
+        // The content of a reaction is an emoji.
+        assert_eq!(
+            filter.keyword_kinds,
+            vec![Kind::TextNote, Kind::ChannelMessage]
+        );
 
         let filter = Args::new(me).kinds(&[1, 9735]).build();
         assert_eq!(filter.kinds, vec![Kind::TextNote, Kind::from(9735u16)]);
@@ -1620,14 +1680,34 @@ mod tests {
         let subs = filter.subscriptions(Timestamp::now());
         assert_eq!(
             kinds_of(&subs[1]),
-            vec![1],
-            "keyword subscription is kind:1"
+            vec![1, 42],
+            "keyword subscription is kind:1 and kind:42"
         );
 
         let reaction = EventBuilder::new(Kind::Reaction, "foo")
             .sign_with_keys(&Keys::generate())
             .expect("sign");
         assert!(filter.match_event(&reaction).is_none());
+    }
+
+    #[test]
+    fn public_chat_message_matches_by_keyword_and_by_mention() {
+        let me = Keys::generate().public_key();
+        let channel = Tag::parse([
+            "e",
+            "a2106aba9d49aabae4d2c89815fa09dc48d42dbe96ad8deca05f628ade30a185",
+            "",
+            "root",
+        ])
+        .unwrap();
+        let filter = Args::new(me).keywords(&["crab"]).build();
+        let named = event_of_kind(42, "hey crab", vec![channel.clone()]);
+        assert_eq!(
+            filter.match_event(&named),
+            Some(MatchReason::Keyword("crab".to_string()))
+        );
+        let tagged = event_of_kind(42, "hello", vec![channel, Tag::public_key(me)]);
+        assert_eq!(filter.match_event(&tagged), Some(MatchReason::Mention));
     }
 
     // --- p tag ---------------------------------------------------------------
@@ -1969,7 +2049,7 @@ mod tests {
         assert_eq!(subs.len(), 2);
         assert!(has_p_tag(&subs[0]));
         assert!(!has_p_tag(&subs[1]));
-        assert_eq!(kinds_of(&subs[1]), vec![1]);
+        assert_eq!(kinds_of(&subs[1]), vec![1, 42]);
 
         // The author subscription must not be p-tag narrowed, or "follow everything X
         // posts" collapses to "X's replies to me".
