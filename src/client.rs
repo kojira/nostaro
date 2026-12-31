@@ -3,6 +3,7 @@ use nostr_sdk::prelude::*;
 use std::time::Duration;
 
 use crate::config::NostaroConfig;
+use crate::contact_list_event::ContactListEvent;
 
 pub async fn create_client(keys: &Keys, config: &NostaroConfig) -> Result<Client> {
     create_client_with_relay_list(keys, &config.active_relays()).await
@@ -203,31 +204,8 @@ pub async fn set_metadata(client: &Client, metadata: &Metadata) -> Result<()> {
     Ok(())
 }
 
-pub async fn fetch_contacts(client: &Client, pubkey: &PublicKey) -> Result<Vec<PublicKey>> {
-    let filter = Filter::new()
-        .kind(Kind::ContactList)
-        .author(*pubkey)
-        .limit(1);
-
-    let events = client.fetch_events(filter, Duration::from_secs(10)).await?;
-
-    if let Some(event) = events.into_iter().next() {
-        let mut contacts = Vec::new();
-        for tag in event.tags {
-            if let Some(TagStandard::PublicKey { public_key, .. }) = tag.as_standardized() {
-                contacts.push(*public_key);
-            }
-        }
-        Ok(contacts)
-    } else {
-        Ok(Vec::new())
-    }
-}
-
-/// The author's latest kind:3 contact-list event, if any. `fetch_contacts` returns only the
-/// pubkeys; callers that also need the event's `created_at` — e.g. to reject a stale
-/// replacement arriving late from another relay — use this. Picks the newest by
-/// `created_at` because each relay may return its own copy.
+/// The author's latest kind:3 contact-list event, if any: the newest `created_at` among the
+/// relays' copies, and the smallest id when they tie (NIP-01).
 pub async fn fetch_contact_list(client: &Client, pubkey: &PublicKey) -> Result<Option<Event>> {
     let filter = Filter::new()
         .kind(Kind::ContactList)
@@ -235,7 +213,8 @@ pub async fn fetch_contact_list(client: &Client, pubkey: &PublicKey) -> Result<O
         .limit(1);
 
     let events = client.fetch_events(filter, Duration::from_secs(10)).await?;
-    Ok(events.into_iter().max_by_key(|e| e.created_at))
+    // `Events` is ordered newest first, then by id.
+    Ok(events.first_owned())
 }
 
 pub async fn fetch_followers(client: &Client, pubkey: &PublicKey) -> Result<Vec<PublicKey>> {
@@ -261,9 +240,7 @@ pub async fn fetch_followers(client: &Client, pubkey: &PublicKey) -> Result<Vec<
     let mut followers = Vec::new();
     for event in &events {
         if Some(&event.created_at) == latest.get(&event.pubkey) {
-            let has_target = event.tags.iter().any(|tag: &Tag| {
-                matches!(tag.as_standardized(), Some(TagStandard::PublicKey { public_key, .. }) if *public_key == *pubkey)
-            });
+            let has_target = ContactListEvent::from_event(event).contains(pubkey);
             if has_target {
                 followers.push(event.pubkey);
             }
@@ -273,15 +250,9 @@ pub async fn fetch_followers(client: &Client, pubkey: &PublicKey) -> Result<Vec<
     Ok(followers)
 }
 
-pub async fn publish_contact_list(client: &Client, contacts: &[PublicKey]) -> Result<()> {
-    let mut tags = Vec::new();
-    for contact in contacts {
-        tags.push(Tag::public_key(*contact));
-    }
-
-    let builder = EventBuilder::new(Kind::ContactList, "").tags(tags);
-    publish(client, builder).await?;
-
+/// Publish `list` as the kind:3 that replaces the one it was read from.
+pub async fn publish_contact_list(client: &Client, list: &ContactListEvent) -> Result<()> {
+    publish(client, list.to_builder(Timestamp::now())?).await?;
     Ok(())
 }
 

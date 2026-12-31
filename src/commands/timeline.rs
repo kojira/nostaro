@@ -7,6 +7,7 @@ use std::time::Duration;
 use crate::cache::CacheDb;
 use crate::client::{self, Window};
 use crate::config::NostaroConfig;
+use crate::contact_list_event::ContactListEvent;
 use crate::keys;
 use crate::outln;
 use crate::output;
@@ -250,7 +251,10 @@ pub async fn run(limit: usize, scope: TimelineScope, options: TimelineOptions) -
     // Read once in both modes. This is a single kind:3 — constant in the number
     // of follows — and it is only used to label who you already follow, never
     // expanded into a profile lookup per author.
-    let contacts = client::fetch_contacts(&nostr_client, &keys.public_key()).await?;
+    let contacts = client::fetch_contact_list(&nostr_client, &keys.public_key())
+        .await?
+        .map(|event| ContactListEvent::from_event(&event).pubkeys())
+        .unwrap_or_default();
     let following_set: HashSet<PublicKey> = contacts.iter().copied().collect();
 
     let mut all_events = match scope {

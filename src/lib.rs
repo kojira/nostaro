@@ -3,6 +3,7 @@ pub mod channel_chat;
 pub mod client;
 pub mod commands;
 pub mod config;
+pub mod contact_list_event;
 pub mod keys;
 pub mod output;
 pub mod read_extras;

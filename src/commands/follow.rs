@@ -5,6 +5,7 @@ use std::path::Path;
 use crate::client;
 use crate::commands::contact_list::{self, ContactListPlan, ListMode};
 use crate::config::NostaroConfig;
+use crate::contact_list_event::{ContactListEvent, Follow};
 use crate::keys;
 use crate::outln;
 use crate::output;
@@ -76,6 +77,14 @@ fn emit(entries: &[Entry]) -> Result<()> {
     Ok(())
 }
 
+/// The user's own list, as the base of an update.
+async fn own_contact_list(client: &Client, pubkey: &PublicKey) -> Result<ContactListEvent> {
+    Ok(client::fetch_contact_list(client, pubkey)
+        .await?
+        .map(|event| ContactListEvent::from_event(&event))
+        .unwrap_or_default())
+}
+
 pub async fn follow(pubkey_str: &str) -> Result<()> {
     let config = NostaroConfig::load()?;
     let keys = keys::keys_from_config(&config)?;
@@ -83,17 +92,16 @@ pub async fn follow(pubkey_str: &str) -> Result<()> {
 
     let pubkey = resolve_pubkey(pubkey_str)?;
 
-    let mut contacts = client::fetch_contacts(&nostr_client, &keys.public_key()).await?;
+    let current = own_contact_list(&nostr_client, &keys.public_key()).await?;
+    let plan = contact_list::plan(&current, &[Follow::from(pubkey)], ListMode::Add);
 
-    if contacts.contains(&pubkey) {
+    if plan.is_noop() {
         println!("Already following {}", pubkey.to_bech32()?);
         nostr_client.disconnect().await;
         return Ok(());
     }
 
-    contacts.push(pubkey);
-
-    client::publish_contact_list(&nostr_client, &contacts).await?;
+    client::publish_contact_list(&nostr_client, &plan.list).await?;
     println!("Now following {}", pubkey.to_bech32()?);
 
     nostr_client.disconnect().await;
@@ -128,23 +136,23 @@ pub async fn unfollow_from_file(path: &Path, all: bool) -> Result<()> {
 }
 
 /// One contact list read, one publish, and a summary of what changed.
-async fn apply_listing(path: &Path, wanted: &[PublicKey], mode: ListMode) -> Result<()> {
+async fn apply_listing(path: &Path, wanted: &[Follow], mode: ListMode) -> Result<()> {
     let config = NostaroConfig::load()?;
     let keys = keys::keys_from_config(&config)?;
     let nostr_client = client::create_client(&keys, &config).await?;
 
-    let current = client::fetch_contacts(&nostr_client, &keys.public_key()).await?;
+    let current = own_contact_list(&nostr_client, &keys.public_key()).await?;
     let plan = contact_list::plan(&current, wanted, mode);
 
-    // The publish closure takes ownership of the contacts it publishes, and only a
+    // The publish closure takes ownership of the list it publishes, and only a
     // shared reference to the client (which stays usable for the disconnect below).
     let conn = &nostr_client;
-    let published = contact_list::publish_plan(&plan, |contacts| async move {
-        client::publish_contact_list(conn, &contacts).await
+    let published = contact_list::publish_plan(&plan, |list| async move {
+        client::publish_contact_list(conn, &list).await
     })
     .await?;
 
-    report_listing(path, mode, &plan, current.len(), published);
+    report_listing(path, mode, &plan, current.pubkeys().len(), published);
     nostr_client.disconnect().await;
     Ok(())
 }
@@ -177,22 +185,23 @@ fn report_listing(
         return;
     }
 
+    let now_following = plan.list.pubkeys().len();
     match mode {
         ListMode::Add => println!(
             "Added {} user(s) from {file}; now following {} (was {before}).",
             plan.added.len(),
-            plan.contacts.len()
+            now_following
         ),
         ListMode::Replace => println!(
             "Replaced the follow list from {file}: {} user(s), added {}, removed {} (was {before}).",
-            plan.contacts.len(),
+            now_following,
             plan.added.len(),
             plan.removed.len()
         ),
         ListMode::Remove => println!(
             "Unfollowed {} user(s) from {file}; now following {} (was {before}).",
             plan.removed.len(),
-            plan.contacts.len()
+            now_following
         ),
         ListMode::RemoveAll => println!(
             "Unfollowed all {} user(s); the follow list is now empty.",
@@ -209,17 +218,16 @@ pub async fn unfollow(pubkey_str: &str) -> Result<()> {
 
     let pubkey = resolve_pubkey(pubkey_str)?;
 
-    let mut contacts = client::fetch_contacts(&nostr_client, &keys.public_key()).await?;
+    let current = own_contact_list(&nostr_client, &keys.public_key()).await?;
+    let plan = contact_list::plan(&current, &[Follow::from(pubkey)], ListMode::Remove);
 
-    if !contacts.contains(&pubkey) {
+    if plan.is_noop() {
         println!("Not following {}", pubkey.to_bech32()?);
         nostr_client.disconnect().await;
         return Ok(());
     }
 
-    contacts.retain(|&p| p != pubkey);
-
-    client::publish_contact_list(&nostr_client, &contacts).await?;
+    client::publish_contact_list(&nostr_client, &plan.list).await?;
     println!("Unfollowed {}", pubkey.to_bech32()?);
 
     nostr_client.disconnect().await;
@@ -236,7 +244,10 @@ pub async fn following(npub_str: Option<&str>) -> Result<()> {
         None => keys.public_key(),
     };
 
-    let contacts = client::fetch_contacts(&nostr_client, &target_pubkey).await?;
+    let contacts = client::fetch_contact_list(&nostr_client, &target_pubkey)
+        .await?
+        .map(|event| ContactListEvent::from_event(&event).pubkeys())
+        .unwrap_or_default();
 
     if contacts.is_empty() {
         if npub_str.is_some() {
