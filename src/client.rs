@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use crate::config::NostaroConfig;
 use crate::contact_list_event::ContactListEvent;
+use crate::relay_answers;
 
 pub async fn create_client(keys: &Keys, config: &NostaroConfig) -> Result<Client> {
     create_client_with_relay_list(keys, &config.active_relays()).await
@@ -14,7 +15,17 @@ pub async fn create_client(keys: &Keys, config: &NostaroConfig) -> Result<Client
 /// Used by `watch --relay <url>` so callers (e.g. OpenCrab) can pin the exact relay set
 /// without it being overridden by whatever is in the account's config.toml.
 pub async fn create_client_with_relay_list(keys: &Keys, relay_urls: &[String]) -> Result<Client> {
-    let client = Client::builder().signer(keys.clone()).build();
+    // The SDK silently drops events over its own limits. A contact list lost that way looks
+    // like no contact list, so its event limits are off for kind:3.
+    let mut limits = RelayLimits::default();
+    limits.events = limits
+        .events
+        .set_max_size_per_kind(Kind::ContactList, None)
+        .set_max_num_tags_per_kind(Kind::ContactList, None);
+    let client = Client::builder()
+        .signer(keys.clone())
+        .opts(Options::new().relay_limits(limits))
+        .build();
 
     for relay in relay_urls {
         client.add_relay(relay).await?;
@@ -204,17 +215,55 @@ pub async fn set_metadata(client: &Client, metadata: &Metadata) -> Result<()> {
     Ok(())
 }
 
-/// The author's latest kind:3 contact-list event, if any: the newest `created_at` among the
-/// relays' copies, and the smallest id when they tie (NIP-01).
-pub async fn fetch_contact_list(client: &Client, pubkey: &PublicKey) -> Result<Option<Event>> {
-    let filter = Filter::new()
+const CONTACT_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn contact_list_filter(pubkey: &PublicKey) -> Filter {
+    Filter::new()
         .kind(Kind::ContactList)
         .author(*pubkey)
-        .limit(1);
+        .limit(1)
+}
 
-    let events = client.fetch_events(filter, Duration::from_secs(10)).await?;
+/// The author's latest kind:3 contact-list event, if any: the newest `created_at` among the
+/// relays' copies, and the smallest id when they tie (NIP-01).
+///
+/// For showing only: `None` also covers relays that did not answer. Updates start from
+/// [`fetch_own_contact_list`].
+pub async fn fetch_contact_list(client: &Client, pubkey: &PublicKey) -> Result<Option<Event>> {
+    let events = client
+        .fetch_events(contact_list_filter(pubkey), CONTACT_LIST_TIMEOUT)
+        .await?;
     // `Events` is ordered newest first, then by id.
     Ok(events.first_owned())
+}
+
+/// The user's own contact list, or an error when it could not be read. Every update starts
+/// from this.
+///
+/// Publishing a kind:3 replaces the whole list, so "no list" is only believed when every
+/// relay said so. A list that was found is used even if some relays did not answer, with a
+/// warning on stderr.
+pub async fn fetch_own_contact_list(
+    client: &Client,
+    pubkey: &PublicKey,
+) -> Result<ContactListEvent> {
+    let filter = contact_list_filter(pubkey);
+    let answers = relay_answers::ask_every_relay(client, &filter, CONTACT_LIST_TIMEOUT).await;
+    let failures = relay_answers::failures(&answers);
+    match relay_answers::current_version(&answers) {
+        Some(event) => {
+            for failure in failures {
+                eprintln!("Warning: follow list not read from {failure}");
+            }
+            Ok(ContactListEvent::from_event(event))
+        }
+        None if answers.is_empty() => bail!("no relay to read the follow list from"),
+        None if failures.is_empty() => Ok(ContactListEvent::default()),
+        None => bail!(
+            "could not read the follow list; not taking it for an empty one ({})",
+            failures.join("; ")
+        ),
+    }
 }
 
 pub async fn fetch_followers(client: &Client, pubkey: &PublicKey) -> Result<Vec<PublicKey>> {

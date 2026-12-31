@@ -77,14 +77,6 @@ fn emit(entries: &[Entry]) -> Result<()> {
     Ok(())
 }
 
-/// The user's own list, as the base of an update.
-async fn own_contact_list(client: &Client, pubkey: &PublicKey) -> Result<ContactListEvent> {
-    Ok(client::fetch_contact_list(client, pubkey)
-        .await?
-        .map(|event| ContactListEvent::from_event(&event))
-        .unwrap_or_default())
-}
-
 pub async fn follow(pubkey_str: &str) -> Result<()> {
     let config = NostaroConfig::load()?;
     let keys = keys::keys_from_config(&config)?;
@@ -92,7 +84,7 @@ pub async fn follow(pubkey_str: &str) -> Result<()> {
 
     let pubkey = resolve_pubkey(pubkey_str)?;
 
-    let current = own_contact_list(&nostr_client, &keys.public_key()).await?;
+    let current = client::fetch_own_contact_list(&nostr_client, &keys.public_key()).await?;
     let plan = contact_list::plan(&current, &[Follow::from(pubkey)], ListMode::Add);
 
     if plan.is_noop() {
@@ -141,7 +133,7 @@ async fn apply_listing(path: &Path, wanted: &[Follow], mode: ListMode) -> Result
     let keys = keys::keys_from_config(&config)?;
     let nostr_client = client::create_client(&keys, &config).await?;
 
-    let current = own_contact_list(&nostr_client, &keys.public_key()).await?;
+    let current = client::fetch_own_contact_list(&nostr_client, &keys.public_key()).await?;
     let plan = contact_list::plan(&current, wanted, mode);
 
     // The publish closure takes ownership of the list it publishes, and only a
@@ -218,7 +210,7 @@ pub async fn unfollow(pubkey_str: &str) -> Result<()> {
 
     let pubkey = resolve_pubkey(pubkey_str)?;
 
-    let current = own_contact_list(&nostr_client, &keys.public_key()).await?;
+    let current = client::fetch_own_contact_list(&nostr_client, &keys.public_key()).await?;
     let plan = contact_list::plan(&current, &[Follow::from(pubkey)], ListMode::Remove);
 
     if plan.is_noop() {
