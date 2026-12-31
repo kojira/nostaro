@@ -1,14 +1,17 @@
-//! The follow and petname commands, run as a user runs them, against relays on localhost.
+//! What nostaro does with the answers of relays, tried against relays on localhost. The follow
+//! and petname commands are run as a user runs them.
 
 #[path = "support/fake_relay.rs"]
 mod fake_relay;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use fake_relay::{FakeRelay, Reads};
+use nostaro::commands::watch::get_author_name;
 use nostaro::config::NostaroConfig;
 use nostr_sdk::prelude::*;
 
@@ -387,6 +390,37 @@ async fn following_someone_else_does_not_show_their_petnames() {
     let document = read_json(&out);
     assert_eq!(document["count"], 1);
     assert!(document["users"][0].get("petname").is_none());
+}
+
+#[tokio::test]
+async fn watch_retries_an_author_name_it_could_not_read() {
+    let relay = FakeRelay::start(Reads::Refuse, vec![]).await;
+    let [alice, nameless] = [Keys::generate(), Keys::generate()];
+    relay.store(
+        EventBuilder::metadata(&Metadata::new().name("alice"))
+            .sign_with_keys(&alice)
+            .unwrap(),
+    );
+    let client = nostaro::client::create_client_with_relay_list(
+        &Keys::generate(),
+        std::slice::from_ref(&relay.url),
+    )
+    .await
+    .unwrap();
+    let mut cache = HashMap::new();
+
+    let name = get_author_name(&client, &alice.public_key(), &mut cache).await;
+    assert_eq!(name, None);
+    relay.set_reads(Reads::Answer);
+    let name = get_author_name(&client, &alice.public_key(), &mut cache).await;
+    assert_eq!(name.as_deref(), Some("alice"));
+
+    // Someone without a profile is asked about once.
+    for _ in 0..2 {
+        let name = get_author_name(&client, &nameless.public_key(), &mut cache).await;
+        assert_eq!(name, None);
+    }
+    assert_eq!(relay.requests_for(Kind::Metadata), 3);
 }
 
 /// `Client::fetch_events` answers `Ok` with nothing here.

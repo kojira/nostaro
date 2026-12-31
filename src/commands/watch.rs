@@ -8,6 +8,7 @@ use crate::client;
 use crate::config::NostaroConfig;
 use crate::contact_list_event::ContactListEvent;
 use crate::keys;
+use crate::relay_answers;
 use crate::utils::resolve_pubkey;
 
 /// How stale an event can be (relative to now) before watch drops it as a replay.
@@ -1404,7 +1405,10 @@ async fn build_json_event(
     Ok(serde_json::to_string(&json_event)?)
 }
 
-async fn get_author_name(
+/// The author's name for `author_name`, remembered for the session. A lookup that some relay did
+/// not answer is only remembered if it found a profile: one slow moment must not leave the
+/// author nameless until watch is restarted.
+pub async fn get_author_name(
     nostr_client: &Client,
     pubkey: &PublicKey,
     cache: &mut HashMap<PublicKey, Option<String>>,
@@ -1413,15 +1417,17 @@ async fn get_author_name(
         return name.clone();
     }
 
-    let name =
-        match client::fetch_profile_with_timeout(nostr_client, pubkey, AUTHOR_NAME_FETCH_TIMEOUT)
-            .await
-        {
-            Ok(Some(metadata)) => resolve_display_name(&metadata),
-            _ => None,
-        };
+    let filter = Filter::new().kind(Kind::Metadata).author(*pubkey).limit(1);
+    let answers =
+        relay_answers::ask_every_relay(nostr_client, &filter, AUTHOR_NAME_FETCH_TIMEOUT).await;
+    let profile = relay_answers::current_version(&answers);
+    let name = profile
+        .and_then(|event| Metadata::from_json(&event.content).ok())
+        .and_then(|metadata| resolve_display_name(&metadata));
 
-    cache.insert(*pubkey, name.clone());
+    if profile.is_some() || relay_answers::failures(&answers).is_empty() {
+        cache.insert(*pubkey, name.clone());
+    }
     name
 }
 
