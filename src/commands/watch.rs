@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use crate::client;
 use crate::config::NostaroConfig;
+use crate::contact_list_event::ContactListEvent;
 use crate::keys;
+use crate::relay_answers;
 use crate::utils::resolve_pubkey;
 
 /// How stale an event can be (relative to now) before watch drops it as a replay.
@@ -982,20 +984,9 @@ fn follows_update_subscription_id() -> SubscriptionId {
     SubscriptionId::new("nostaro-follows-update")
 }
 
-/// The pubkeys `p`-tagged by a kind:3 contact list. Mirrors [`client::fetch_contacts`]'s
-/// extraction so the initial fetch and a live update agree on what "follows" means.
+/// The people on a kind:3 contact list.
 fn contacts_from_event(event: &Event) -> Vec<PublicKey> {
-    event
-        .tags
-        .iter()
-        .filter_map(|tag| {
-            if let Some(TagStandard::PublicKey { public_key, .. }) = tag.as_standardized() {
-                Some(*public_key)
-            } else {
-                None
-            }
-        })
-        .collect()
+    ContactListEvent::from_event(event).pubkeys()
 }
 
 /// Whether an incoming kind:3 should replace the applied one: only when none is applied yet
@@ -1414,7 +1405,10 @@ async fn build_json_event(
     Ok(serde_json::to_string(&json_event)?)
 }
 
-async fn get_author_name(
+/// The author's name for `author_name`, remembered for the session. A lookup that some relay did
+/// not answer is only remembered if it found a profile: one slow moment must not leave the
+/// author nameless until watch is restarted.
+pub async fn get_author_name(
     nostr_client: &Client,
     pubkey: &PublicKey,
     cache: &mut HashMap<PublicKey, Option<String>>,
@@ -1423,15 +1417,17 @@ async fn get_author_name(
         return name.clone();
     }
 
-    let name =
-        match client::fetch_profile_with_timeout(nostr_client, pubkey, AUTHOR_NAME_FETCH_TIMEOUT)
-            .await
-        {
-            Ok(Some(metadata)) => resolve_display_name(&metadata),
-            _ => None,
-        };
+    let filter = Filter::new().kind(Kind::Metadata).author(*pubkey).limit(1);
+    let answers =
+        relay_answers::ask_every_relay(nostr_client, &filter, AUTHOR_NAME_FETCH_TIMEOUT).await;
+    let profile = relay_answers::current_version(&answers);
+    let name = profile
+        .and_then(|event| Metadata::from_json(&event.content).ok())
+        .and_then(|metadata| resolve_display_name(&metadata));
 
-    cache.insert(*pubkey, name.clone());
+    if profile.is_some() || relay_answers::failures(&answers).is_empty() {
+        cache.insert(*pubkey, name.clone());
+    }
     name
 }
 
@@ -2326,8 +2322,10 @@ mod tests {
     fn contacts_from_event_reads_the_p_tags() {
         let a = Keys::generate().public_key();
         let b = Keys::generate().public_key();
+        // The second tag is one `as_standardized` does not read as a plain `p` tag.
+        let named = Tag::parse(["p", &b.to_hex(), "wss://relay.example", "speaker"]).unwrap();
         let list = EventBuilder::new(Kind::ContactList, "")
-            .tags(vec![Tag::public_key(a), Tag::public_key(b)])
+            .tags(vec![Tag::public_key(a), named])
             .sign_with_keys(&Keys::generate())
             .expect("sign");
         assert_eq!(contacts_from_event(&list), vec![a, b]);
