@@ -238,7 +238,7 @@ fn test_out_is_global_and_defaults_to_stdout() {
 #[test]
 fn test_json_out_is_gated_to_the_commands_that_produce_it() {
     use clap::Parser;
-    let supported: [&[&str]; 7] = [
+    let supported: [&[&str]; 9] = [
         &["nostaro", "following"],
         &["nostaro", "followers"],
         &["nostaro", "timeline"],
@@ -249,6 +249,8 @@ fn test_json_out_is_gated_to_the_commands_that_produce_it() {
         &["nostaro", "search", "query"],
         &["nostaro", "get", "note1abc"],
         &["nostaro", "profile", "show"],
+        &["nostaro", "petname", "list"],
+        &["nostaro", "petname", "set", "--from-file", "/tmp/p.json"],
     ];
     for args in supported {
         let cli = Cli::try_parse_from(args.iter().copied()).unwrap();
@@ -313,6 +315,19 @@ fn test_timeline_global_takes_the_same_limit() {
             _ => panic!("wrong command"),
         }
     }
+}
+
+#[test]
+fn test_petname_set_takes_a_user_and_a_name_or_a_file() {
+    use clap::Parser;
+    for args in [
+        &["set"][..],
+        &["set", "npub1abc"],
+        &["set", "npub1abc", "alice", "--from-file", "/tmp/p.json"],
+    ] {
+        parse_error(&[&["nostaro", "petname"], args].concat());
+    }
+    Cli::try_parse_from(["nostaro", "petname", "set", "npub1abc", "alice"]).unwrap();
 }
 
 #[test]

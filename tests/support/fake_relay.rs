@@ -66,6 +66,10 @@ impl FakeRelay {
         self.state().stored.push(event);
     }
 
+    pub fn set_reads(&self, reads: Reads) {
+        self.state().reads = reads;
+    }
+
     /// The events clients sent, in order.
     pub fn published(&self) -> Vec<Event> {
         self.state().published.clone()

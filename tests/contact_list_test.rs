@@ -3,7 +3,7 @@
 #[path = "support/fake_relay.rs"]
 mod fake_relay;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -208,6 +208,146 @@ async fn a_very_long_list_is_not_taken_for_no_list() {
     account.run_ok(&["follow", &bob.to_hex()]).await;
 
     assert_eq!(relay.published()[0].tags.len(), tags.len() + 1);
+}
+
+fn read_json(path: &Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn petnames_are_set_listed_and_removed() {
+    let relay = FakeRelay::start(Reads::Answer, vec![]).await;
+    let account = Account::new(&[&relay]);
+    let [alice, bob, stranger] = people();
+    let tags = [p(&alice, &[]), p(&bob, &["wss://relay.example"])];
+    relay.store(account.contact_list(&tags, Timestamp::now()));
+    let alice_npub = alice.to_bech32().unwrap();
+
+    account
+        .run_ok(&["petname", "set", &alice_npub, " al\nice "])
+        .await;
+    let named = &relay.published()[0];
+    assert_eq!(
+        raw_tags(named),
+        [p(&alice, &["", "alice"]), tags[1].clone()]
+    );
+    assert_eq!(named.content, CONTENT);
+
+    // The same name again, a stranger, and a name with nothing in it: no event.
+    account
+        .run_ok(&["petname", "set", &alice_npub, "alice"])
+        .await;
+    for args in [
+        &["petname", "set", &stranger.to_hex(), "x"][..],
+        &["petname", "remove", &stranger.to_hex()],
+        &["petname", "set", &alice_npub, " \n"],
+    ] {
+        assert!(!account.run(args).await.status.success(), "{args:?}");
+    }
+    assert_eq!(relay.published().len(), 1);
+
+    let out = account.dir.join("out.json");
+    let json = ["--out", out.to_str().unwrap(), "--out-format", "json"];
+    account
+        .run_ok(&[&["petname", "list"][..], &json].concat())
+        .await;
+    let alice_entry =
+        serde_json::json!({"npub": alice_npub, "hex": alice.to_hex(), "petname": "alice"});
+    assert_eq!(
+        read_json(&out),
+        serde_json::json!({"count": 1, "users": [alice_entry]})
+    );
+    account.run_ok(&[&["following"][..], &json].concat()).await;
+    assert_eq!(
+        read_json(&out),
+        serde_json::json!({"count": 2, "users": [
+            alice_entry,
+            {"npub": bob.to_bech32().unwrap(), "hex": bob.to_hex()},
+        ]})
+    );
+
+    account.run_ok(&["petname", "remove", &alice_npub]).await;
+    assert_eq!(raw_tags(&relay.published()[1]), tags);
+}
+
+#[tokio::test]
+async fn a_petname_file_is_one_event_and_a_full_report() {
+    let relay = FakeRelay::start(Reads::Answer, vec![]).await;
+    let account = Account::new(&[&relay]);
+    let [alice, bob, carol, stranger] = people();
+    relay.store(account.contact_list(
+        &[
+            p(&alice, &[]),
+            p(&bob, &["", "bob"]),
+            p(&carol, &["", "carol"]),
+        ],
+        Timestamp::now(),
+    ));
+    let file = account.dir.join("petnames.json");
+    let users = serde_json::json!({ "users": [
+        {"npub": alice.to_bech32().unwrap(), "petname": "alice"},
+        {"hex": bob.to_hex(), "petname": ""},
+        {"hex": carol.to_hex(), "petname": "carol"},
+        {"hex": stranger.to_hex(), "petname": "x"},
+    ]});
+    std::fs::write(&file, users.to_string()).unwrap();
+    let out = account.dir.join("out.json");
+    let args = [
+        "petname",
+        "set",
+        "--from-file",
+        file.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--out-format",
+        "json",
+    ];
+
+    account.run_ok(&args).await;
+    assert_eq!(
+        read_json(&out),
+        serde_json::json!({
+            "published": true,
+            "changed": [
+                {"hex": alice.to_hex(), "npub": alice.to_bech32().unwrap(), "petname": "alice"},
+                {"hex": bob.to_hex(), "npub": bob.to_bech32().unwrap(), "petname": ""},
+            ],
+            "unchanged": [carol.to_hex()],
+            "not_following": [stranger.to_hex()],
+        })
+    );
+    account.run_ok(&args).await;
+    assert_eq!(read_json(&out)["published"], false);
+    assert_eq!(relay.published().len(), 1);
+
+    relay.set_reads(Reads::Refuse);
+    assert!(!account.run(&args).await.status.success());
+    assert_eq!(relay.published().len(), 1);
+}
+
+/// The names on someone else's list are not the user's petnames.
+#[tokio::test]
+async fn following_someone_else_does_not_show_their_petnames() {
+    let relay = FakeRelay::start(Reads::Answer, vec![]).await;
+    let account = Account::new(&[&relay]);
+    let other = Account::new(&[&relay]);
+    let [alice] = people();
+    relay.store(other.contact_list(&[p(&alice, &["", "alice"])], Timestamp::now()));
+
+    let out = account.dir.join("out.json");
+    account
+        .run_ok(&[
+            "following",
+            &other.keys.public_key().to_hex(),
+            "--out",
+            out.to_str().unwrap(),
+            "--out-format",
+            "json",
+        ])
+        .await;
+    let document = read_json(&out);
+    assert_eq!(document["count"], 1);
+    assert!(document["users"][0].get("petname").is_none());
 }
 
 /// `Client::fetch_events` answers `Ok` with nothing here.

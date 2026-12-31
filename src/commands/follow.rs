@@ -11,8 +11,8 @@ use crate::outln;
 use crate::output;
 use crate::utils::resolve_pubkey;
 
-/// One entry of a following/followers listing: the npub and the hex pubkey
-/// (what a kind:3 `p` tag needs).
+/// One entry of a following/followers listing: the npub, the hex pubkey (what a
+/// kind:3 `p` tag needs) and the petname the listed kind:3 itself carries.
 ///
 /// Deliberately no display name. Listing a follow set is one kind:3 read; a
 /// name per entry would be one kind:0 read per entry on top of it (979 follows
@@ -22,45 +22,56 @@ use crate::utils::resolve_pubkey;
 struct Entry {
     npub: String,
     hex: String,
+    petname: Option<String>,
 }
 
-/// Turn the pubkeys of a kind:3 into printable entries. Pure conversion — it
+/// Turn the people on a kind:3 into printable entries. Pure conversion — it
 /// talks to no relay.
-fn describe(pubkeys: &[PublicKey]) -> Result<Vec<Entry>> {
-    pubkeys
+fn describe(follows: &[Follow]) -> Result<Vec<Entry>> {
+    follows
         .iter()
-        .map(|pubkey| {
+        .map(|follow| {
             Ok(Entry {
-                npub: pubkey.to_bech32()?,
-                hex: pubkey.to_hex(),
+                npub: follow.pubkey.to_bech32()?,
+                hex: follow.pubkey.to_hex(),
+                petname: follow.petname.clone(),
             })
         })
         .collect()
 }
 
-/// Assembling a listing takes pubkeys and nothing else — no client, no `async`,
+/// Assembling a listing takes what the kind:3 says and nothing else — no client, no `async`,
 /// so it cannot reach a relay. This pins that shape: putting a name back on an
 /// entry means fetching a kind:0 per entry, which means `describe` has to grow a
 /// `&Client` or become `async`, and this line stops compiling. If you are here
 /// because of that error, you are about to re-add 979 round trips to a
 /// 979-follow listing — that is the cost #8 removed.
-const _: fn(&[PublicKey]) -> Result<Vec<Entry>> = describe;
+const _: fn(&[Follow]) -> Result<Vec<Entry>> = describe;
 
-/// The `--out-format json` document: npub and hex per user, nothing else.
+/// The `--out-format json` document: npub and hex per user, and the petname if there is one.
 fn to_json(entries: &[Entry]) -> serde_json::Value {
     let users: Vec<serde_json::Value> = entries
         .iter()
         .map(|entry| {
-            serde_json::json!({
+            let mut user = serde_json::json!({
                 "npub": entry.npub,
                 "hex": entry.hex,
-            })
+            });
+            if let Some(petname) = &entry.petname {
+                user["petname"] = petname.as_str().into();
+            }
+            user
         })
         .collect();
     serde_json::json!({
         "count": users.len(),
         "users": users,
     })
+}
+
+/// The JSON listing of `follows`, shared with `petname list`.
+pub(super) fn listing_json(follows: &[Follow]) -> Result<serde_json::Value> {
+    Ok(to_json(&describe(follows)?))
 }
 
 /// Emit the listing: one line per user, or a JSON document when the caller
@@ -236,10 +247,16 @@ pub async fn following(npub_str: Option<&str>) -> Result<()> {
         None => keys.public_key(),
     };
 
-    let contacts = client::fetch_contact_list(&nostr_client, &target_pubkey)
+    let mut contacts = client::fetch_contact_list(&nostr_client, &target_pubkey)
         .await?
-        .map(|event| ContactListEvent::from_event(&event).pubkeys())
+        .map(|event| ContactListEvent::from_event(&event).follows())
         .unwrap_or_default();
+    if target_pubkey != keys.public_key() {
+        // The petnames on someone else's list are theirs, not the user's.
+        for contact in &mut contacts {
+            contact.petname = None;
+        }
+    }
 
     if contacts.is_empty() {
         if npub_str.is_some() {
@@ -285,6 +302,7 @@ pub async fn followers(npub_str: Option<&str>) -> Result<()> {
     }
 
     println!("{} follower(s):", follower_list.len());
+    let follower_list: Vec<Follow> = follower_list.into_iter().map(Follow::from).collect();
     let entries = describe(&follower_list)?;
     emit(&entries)?;
 
@@ -296,6 +314,10 @@ pub async fn followers(npub_str: Option<&str>) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn follows(pubkeys: &[PublicKey]) -> Vec<Follow> {
+        pubkeys.iter().copied().map(Follow::from).collect()
+    }
+
     fn sample_pubkeys() -> Vec<PublicKey> {
         (0..3).map(|_| Keys::generate().public_key()).collect()
     }
@@ -303,7 +325,7 @@ mod tests {
     #[test]
     fn describe_yields_npub_and_hex_only() {
         let pubkeys = sample_pubkeys();
-        let entries = describe(&pubkeys).unwrap();
+        let entries = describe(&follows(&pubkeys)).unwrap();
 
         assert_eq!(entries.len(), pubkeys.len());
         for (entry, pubkey) in entries.iter().zip(&pubkeys) {
@@ -315,7 +337,7 @@ mod tests {
     #[test]
     fn json_users_carry_no_name_field() {
         let pubkeys = sample_pubkeys();
-        let document = to_json(&describe(&pubkeys).unwrap());
+        let document = to_json(&describe(&follows(&pubkeys)).unwrap());
 
         assert_eq!(document["count"], pubkeys.len());
         let users = document["users"].as_array().unwrap();
@@ -337,6 +359,16 @@ mod tests {
             assert_eq!(object["npub"], pubkey.to_bech32().unwrap());
             assert_eq!(object["hex"], pubkey.to_hex());
         }
+    }
+
+    #[test]
+    fn json_users_carry_the_petname_only_when_there_is_one() {
+        let pubkeys = sample_pubkeys();
+        let mut named = follows(&pubkeys);
+        named[1].petname = Some("alice".to_string());
+        let document = listing_json(&named).unwrap();
+        assert_eq!(document["users"][1]["petname"], "alice");
+        assert!(document["users"][0].get("petname").is_none());
     }
 
     /// An empty listing is still a listing: `count: 0` with an empty array,
@@ -366,7 +398,10 @@ mod tests {
         let path = dir.join("following.txt");
 
         let pubkeys = sample_pubkeys();
-        let entries = describe(&pubkeys).unwrap();
+        // A petname does not change the text line: it has to stay readable by --from-file.
+        let mut named = follows(&pubkeys);
+        named[0].petname = Some("alice".to_string());
+        let entries = describe(&named).unwrap();
 
         output::configure(Some(path.clone()), OutFormat::Text);
         emit(&entries).unwrap();

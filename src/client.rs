@@ -1,5 +1,6 @@
 use anyhow::{bail, Result};
 use nostr_sdk::prelude::*;
+use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::config::NostaroConfig;
@@ -237,6 +238,15 @@ pub async fn fetch_contact_list(client: &Client, pubkey: &PublicKey) -> Result<O
     Ok(events.first_owned())
 }
 
+/// The petnames on the user's own contact list, for showing. Empty when the list could not be
+/// read: a listing does not fail over the names next to it.
+pub async fn fetch_own_petnames(client: &Client, own: &PublicKey) -> HashMap<PublicKey, String> {
+    match fetch_contact_list(client, own).await {
+        Ok(Some(event)) => ContactListEvent::from_event(&event).petnames(),
+        _ => HashMap::new(),
+    }
+}
+
 /// The user's own contact list, or an error when it could not be read. Every update starts
 /// from this.
 ///
@@ -276,8 +286,7 @@ pub async fn fetch_followers(client: &Client, pubkey: &PublicKey) -> Result<Vec<
         .collect();
 
     // Deduplicate by author: keep only the latest ContactList per author
-    let mut latest: std::collections::HashMap<PublicKey, Timestamp> =
-        std::collections::HashMap::new();
+    let mut latest: HashMap<PublicKey, Timestamp> = HashMap::new();
     for event in &events {
         let entry = latest.entry(event.pubkey).or_insert(event.created_at);
         if event.created_at > *entry {

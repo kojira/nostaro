@@ -12,7 +12,7 @@ struct Cli {
 
     /// Write the bulk output to this file (overwriting it) instead of stdout;
     /// stdout then keeps only the summary. Supported by: following, followers,
-    /// timeline, search, get, profile show
+    /// timeline, search, get, profile show, petname
     #[arg(long, global = true)]
     out: Option<PathBuf>,
 
@@ -154,6 +154,12 @@ enum Commands {
         /// With --from-file: unfollow everyone (publishes an empty kind:3 list)
         #[arg(long, requires = "from_file", conflicts_with = "only")]
         all: bool,
+    },
+
+    /// Name the people you follow (petnames, NIP-02), stored in your own kind:3
+    Petname {
+        #[command(subcommand)]
+        action: PetnameAction,
     },
 
     /// List users you're following
@@ -364,7 +370,7 @@ impl From<WindowArgs> for nostaro::client::Window {
 /// Extras added to the `--out-format json` document, one relay read each.
 #[derive(clap::Args, Debug, Clone, Copy, Default)]
 struct ExtrasArgs {
-    /// With --out-format json: add "profiles" (name / display_name per author hex)
+    /// With --out-format json: add "profiles" (name / display_name / petname per author hex)
     #[arg(long)]
     with_names: bool,
     /// With --out-format json: add "counts" (replies / reposts / reactions per note hex)
@@ -419,6 +425,30 @@ enum ProfileAction {
         #[arg(long)]
         website: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum PetnameAction {
+    /// Give a followed user a petname, or every user in a JSON file
+    Set {
+        /// Public key (npub, hex, or nprofile) of someone you follow
+        #[arg(required_unless_present = "from_file")]
+        user: Option<String>,
+        /// The petname (at most 64 characters; the rest is cut off)
+        #[arg(required_unless_present = "from_file")]
+        name: Option<String>,
+        /// Apply {"users":[{"hex" or "npub","petname"}]} as one kind:3 event. An empty
+        /// petname removes it; users you do not follow are skipped and reported
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["user", "name"])]
+        from_file: Option<PathBuf>,
+    },
+    /// Remove a followed user's petname
+    Remove {
+        /// Public key (npub, hex, or nprofile) of someone you follow
+        user: String,
+    },
+    /// List the people you follow who have a petname
+    List,
 }
 
 #[derive(Subcommand)]
@@ -509,7 +539,8 @@ enum RelayAction {
 }
 
 /// The commands that can produce an `--out-format json` document.
-const JSON_OUT_COMMANDS: &str = "following, followers, timeline, search, get, profile show";
+const JSON_OUT_COMMANDS: &str =
+    "following, followers, timeline, search, get, profile show, petname";
 
 impl Commands {
     /// Whether this command writes a JSON body.
@@ -525,6 +556,7 @@ impl Commands {
                 | Commands::Timeline { .. }
                 | Commands::Search { .. }
                 | Commands::Get { .. }
+                | Commands::Petname { .. }
                 | Commands::Profile {
                     action: ProfileAction::Show { .. }
                 }
@@ -661,6 +693,19 @@ async fn dispatch(command: Commands) -> anyhow::Result<()> {
             (_, Some(path)) => commands::follow::unfollow_from_file(&path, all).await?,
             (Some(npub), None) => commands::follow::unfollow(&npub).await?,
             (None, None) => anyhow::bail!("unfollow needs a pubkey or --from-file"),
+        },
+        Commands::Petname { action } => match action {
+            PetnameAction::Set {
+                user,
+                name,
+                from_file,
+            } => match (user, name, from_file) {
+                (_, _, Some(path)) => commands::petname::set_from_file(&path).await?,
+                (Some(user), Some(name), None) => commands::petname::set(&user, &name).await?,
+                _ => anyhow::bail!("petname set needs a user and a name, or --from-file"),
+            },
+            PetnameAction::Remove { user } => commands::petname::remove(&user).await?,
+            PetnameAction::List => commands::petname::list().await?,
         },
         Commands::Following { npub } => commands::follow::following(npub.as_deref()).await?,
         Commands::Followers { npub } => commands::follow::followers(npub.as_deref()).await?,

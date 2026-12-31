@@ -8,6 +8,7 @@ pub mod event;
 pub mod follow;
 pub mod get;
 pub mod init;
+pub mod petname;
 pub mod post;
 pub mod profile;
 pub mod pubkey;

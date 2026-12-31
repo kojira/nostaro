@@ -1,7 +1,7 @@
 //! Follow-list files: decide the new kind:3 locally, then publish it **once**.
 //!
 //! `nostaro following --out following.json --out-format json` saves
-//! `{"count":N,"users":[{"npub","hex"}]}`; `--out following.txt` saves one npub per
+//! `{"count":N,"users":[{"npub","hex","petname"}]}`; `--out following.txt` saves one npub per
 //! line. Both are accepted here, so a saved listing can be applied as-is:
 //!
 //! ```text
@@ -138,7 +138,7 @@ fn parse_text_listing(raw: &str) -> Result<Vec<Follow>> {
     Ok(collapse(wanted))
 }
 
-fn resolve_entry(index: usize, entry: &str) -> Result<PublicKey> {
+pub(super) fn resolve_entry(index: usize, entry: &str) -> Result<PublicKey> {
     resolve_pubkey(entry)
         .map_err(|_| anyhow::anyhow!("entry {index} is not a valid pubkey: {entry:?}"))
 }
