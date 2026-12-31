@@ -8,7 +8,7 @@
 
 use anyhow::Result;
 use nostr_sdk::prelude::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use crate::cache::CacheDb;
@@ -137,13 +137,32 @@ pub fn names_by_author(events: &[Event]) -> BTreeMap<String, serde_json::Value> 
         .collect()
 }
 
+/// Add the petnames of `authors` to their entries in `profiles`, creating the entry of someone
+/// without a kind:0. `petnames` are those of the user's own contact list.
+fn add_petnames(
+    profiles: &mut BTreeMap<String, serde_json::Value>,
+    authors: &[PublicKey],
+    petnames: &HashMap<PublicKey, String>,
+) {
+    for author in authors {
+        if let Some(petname) = petnames.get(author) {
+            let profile = profiles
+                .entry(author.to_hex())
+                .or_insert_with(|| serde_json::json!({"name": null, "display_name": null}));
+            profile["petname"] = petname.as_str().into();
+        }
+    }
+}
+
 /// Add the requested extras for `notes` to `document` (a JSON object). One relay read per
-/// extra; a failed read leaves that extra out rather than failing the listing.
+/// extra; a failed read leaves that extra out rather than failing the listing. `petnames` go
+/// into the names; the caller has them from the user's own contact list.
 pub async fn add_to(
     client: &Client,
     document: &mut serde_json::Value,
     notes: &[&Event],
     extras: Extras,
+    petnames: &HashMap<PublicKey, String>,
 ) -> Result<()> {
     if extras.names {
         let authors: Vec<PublicKey> = notes
@@ -156,13 +175,18 @@ pub async fn add_to(
             Vec::new()
         } else {
             client
-                .fetch_events(profile_batch_filter(authors), Duration::from_secs(10))
+                .fetch_events(
+                    profile_batch_filter(authors.clone()),
+                    Duration::from_secs(10),
+                )
                 .await
                 .map(|events| events.into_iter().collect())
                 .unwrap_or_default()
         };
         cache_profiles(&profiles);
-        document["profiles"] = serde_json::to_value(names_by_author(&profiles))?;
+        let mut names = names_by_author(&profiles);
+        add_petnames(&mut names, &authors, petnames);
+        document["profiles"] = serde_json::to_value(names)?;
     }
     if extras.counts {
         let ids: Vec<EventId> = notes.iter().map(|e| e.id).collect();
@@ -294,6 +318,25 @@ mod tests {
         assert_eq!(
             names[&keys.public_key().to_hex()],
             serde_json::json!({"name": "alice", "display_name": "Alice"})
+        );
+    }
+
+    #[test]
+    fn petnames_are_added_to_the_listed_authors() {
+        let [alice, bob, carol, dave] = std::array::from_fn(|_| Keys::generate());
+        let profile = |keys| signed(keys, Kind::Metadata, r#"{"name":"al"}"#, vec![]);
+        let mut names = names_by_author(&[profile(&alice), profile(&carol)]);
+        let [alice, bob, carol, dave] = [alice, bob, carol, dave].map(|k| k.public_key());
+        let petnames = [(alice, "alice"), (bob, "bob"), (dave, "dave")]
+            .map(|(pubkey, name)| (pubkey, name.to_string()));
+        add_petnames(&mut names, &[alice, bob, carol], &petnames.into());
+        assert_eq!(
+            serde_json::to_value(names).unwrap(),
+            serde_json::json!({
+                alice.to_hex(): {"name": "al", "display_name": null, "petname": "alice"},
+                bob.to_hex(): {"name": null, "display_name": null, "petname": "bob"},
+                carol.to_hex(): {"name": "al", "display_name": null},
+            })
         );
     }
 

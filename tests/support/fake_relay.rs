@@ -29,6 +29,7 @@ struct State {
     reads: Reads,
     stored: Vec<Event>,
     published: Vec<Event>,
+    requests: Vec<Filter>,
 }
 
 #[derive(Clone)]
@@ -46,6 +47,7 @@ impl FakeRelay {
                 reads,
                 stored,
                 published: Vec::new(),
+                requests: Vec::new(),
             })),
         };
         let accepting = relay.clone();
@@ -68,6 +70,15 @@ impl FakeRelay {
 
     pub fn set_reads(&self, reads: Reads) {
         self.state().reads = reads;
+    }
+
+    /// How many `REQ`s asked for this kind.
+    pub fn requests_for(&self, kind: Kind) -> usize {
+        self.state()
+            .requests
+            .iter()
+            .filter(|f| f.kinds.as_ref().is_some_and(|kinds| kinds.contains(&kind)))
+            .count()
     }
 
     /// The events clients sent, in order.
@@ -101,6 +112,7 @@ impl FakeRelay {
             Some("REQ") => {
                 let id = &message[1];
                 let filter: Filter = serde_json::from_value(message[2].clone()).unwrap();
+                state.requests.push(filter.clone());
                 match state.reads {
                     Reads::Ignore => Vec::new(),
                     Reads::Refuse => {

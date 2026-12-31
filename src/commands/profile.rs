@@ -21,10 +21,24 @@ pub async fn show(pubkey_str: Option<&str>) -> Result<()> {
     let npub = pubkey.to_bech32()?;
     println!("Fetching profile for {}...\n", npub);
 
-    let metadata = client::fetch_profile(&nostr_client, &pubkey).await?;
+    let own_pubkey = own_keys.public_key();
+    let (metadata, petname) = tokio::join!(client::fetch_profile(&nostr_client, &pubkey), async {
+        if output::is_json() {
+            client::fetch_own_petnames(&nostr_client, &own_pubkey)
+                .await
+                .remove(&pubkey)
+        } else {
+            None
+        }
+    });
+    let metadata = metadata?;
 
     if output::is_json() {
-        output::write_json(&profile_json(&pubkey, metadata.as_ref())?)?;
+        output::write_json(&profile_json(
+            &pubkey,
+            metadata.as_ref(),
+            petname.as_deref(),
+        )?)?;
         if let (Some(metadata), Ok(cache)) = (&metadata, CacheDb::open()) {
             let _ = cache.store_profile(
                 &pubkey.to_hex(),
@@ -87,13 +101,22 @@ pub async fn show(pubkey_str: Option<&str>) -> Result<()> {
 }
 
 /// The `profile show --out-format json` document: the pubkey in hex and npub, and the kind:0
-/// fields (`metadata` is null when the user has no kind:0).
-pub fn profile_json(pubkey: &PublicKey, metadata: Option<&Metadata>) -> Result<serde_json::Value> {
-    Ok(serde_json::json!({
+/// fields (`metadata` is null when the user has no kind:0). `petname` is the name the user's
+/// own contact list gives them, left out when there is none.
+pub fn profile_json(
+    pubkey: &PublicKey,
+    metadata: Option<&Metadata>,
+    petname: Option<&str>,
+) -> Result<serde_json::Value> {
+    let mut document = serde_json::json!({
         "hex": pubkey.to_hex(),
         "npub": pubkey.to_bech32()?,
         "metadata": metadata.map(serde_json::to_value).transpose()?,
-    }))
+    });
+    if let Some(petname) = petname {
+        document["petname"] = petname.into();
+    }
+    Ok(document)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -176,11 +199,15 @@ mod tests {
     fn profile_json_has_ids_and_kind0_fields() {
         let pubkey = Keys::generate().public_key();
         let metadata = Metadata::new().name("alice").about("hi");
-        let document = profile_json(&pubkey, Some(&metadata)).unwrap();
+        let document = profile_json(&pubkey, Some(&metadata), None).unwrap();
         assert_eq!(document["hex"], pubkey.to_hex());
         assert_eq!(document["npub"], pubkey.to_bech32().unwrap());
         assert_eq!(document["metadata"]["name"], "alice");
         assert_eq!(document["metadata"]["about"], "hi");
-        assert!(profile_json(&pubkey, None).unwrap()["metadata"].is_null());
+        assert!(document.get("petname").is_none());
+
+        let document = profile_json(&pubkey, None, Some("al")).unwrap();
+        assert!(document["metadata"].is_null());
+        assert_eq!(document["petname"], "al");
     }
 }

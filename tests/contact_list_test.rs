@@ -325,6 +325,45 @@ async fn a_petname_file_is_one_event_and_a_full_report() {
     assert_eq!(relay.published().len(), 1);
 }
 
+/// `--relay` points the search at relays that do not have the user's contact list.
+#[tokio::test]
+async fn petnames_show_up_next_to_notes_and_profiles() {
+    let home = FakeRelay::start(Reads::Answer, vec![]).await;
+    let search = FakeRelay::start(Reads::Answer, vec![]).await;
+    let account = Account::new(&[&home]);
+    let author = Keys::generate();
+    let hex = author.public_key().to_hex();
+    let tags = [p(&author.public_key(), &["", "alice"])];
+    home.store(account.contact_list(&tags, Timestamp::now()));
+    let note = EventBuilder::text_note("hello")
+        .sign_with_keys(&author)
+        .unwrap();
+    home.store(note.clone());
+    search.store(note.clone());
+
+    let out = account.dir.join("out.json");
+    let json = ["--out", out.to_str().unwrap(), "--out-format", "json"];
+    let profile = serde_json::json!({"name": null, "display_name": null, "petname": "alice"});
+    for args in [
+        &["get", &note.id.to_hex(), "--with-names"][..],
+        &["search", "hello", "--with-names"],
+        &["search", "hello", "--with-names", "--relay", &search.url],
+        &["timeline", "--with-names"],
+    ] {
+        let before = home.requests_for(Kind::ContactList);
+        account.run_ok(&[args, &json].concat()).await;
+        assert_eq!(read_json(&out)["profiles"][&hex], profile, "{args:?}");
+        assert_eq!(home.requests_for(Kind::ContactList), before + 1, "{args:?}");
+    }
+
+    account
+        .run_ok(&[&["profile", "show", "-p", &hex][..], &json].concat())
+        .await;
+    let document = read_json(&out);
+    assert_eq!(document["petname"], "alice");
+    assert!(document["metadata"].is_null());
+}
+
 /// The names on someone else's list are not the user's petnames.
 #[tokio::test]
 async fn following_someone_else_does_not_show_their_petnames() {

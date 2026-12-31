@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Utc};
 use nostr_sdk::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use crate::client;
@@ -62,7 +62,16 @@ pub async fn run(event_ids: &[String], options: GetOptions) -> Result<()> {
         nostr_client.connect().await;
     }
 
-    let mut events = client::fetch_events_by_ids(&nostr_client, &ids).await?;
+    let own_pubkey = keys.public_key();
+    let (events, petnames) =
+        tokio::join!(client::fetch_events_by_ids(&nostr_client, &ids), async {
+            if options.extras.names && output::is_json() {
+                client::fetch_own_petnames(&nostr_client, &own_pubkey).await
+            } else {
+                HashMap::new()
+            }
+        });
+    let mut events = events?;
     // The order asked for, not the relay's.
     events.sort_by_key(|e| ids.iter().position(|id| *id == e.id));
     let found: HashSet<EventId> = events.iter().map(|e| e.id).collect();
@@ -145,7 +154,14 @@ pub async fn run(event_ids: &[String], options: GetOptions) -> Result<()> {
             listed.push(event);
         }
     }
-    read_extras::add_to(&nostr_client, &mut document, &listed, options.extras).await?;
+    read_extras::add_to(
+        &nostr_client,
+        &mut document,
+        &listed,
+        options.extras,
+        &petnames,
+    )
+    .await?;
     output::write_json(&document)?;
 
     nostr_client.disconnect().await;

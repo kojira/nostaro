@@ -251,10 +251,11 @@ pub async fn run(limit: usize, scope: TimelineScope, options: TimelineOptions) -
     // Read once in both modes. This is a single kind:3 — constant in the number
     // of follows — and it is only used to label who you already follow, never
     // expanded into a profile lookup per author.
-    let contacts = client::fetch_contact_list(&nostr_client, &keys.public_key())
+    let contact_list = client::fetch_contact_list(&nostr_client, &keys.public_key())
         .await?
-        .map(|event| ContactListEvent::from_event(&event).pubkeys())
+        .map(|event| ContactListEvent::from_event(&event))
         .unwrap_or_default();
+    let contacts = contact_list.pubkeys();
     let following_set: HashSet<PublicKey> = contacts.iter().copied().collect();
 
     let mut all_events = match scope {
@@ -353,7 +354,14 @@ pub async fn run(limit: usize, scope: TimelineScope, options: TimelineOptions) -
             cache.as_ref(),
         )?;
         let notes: Vec<&Event> = all_events.iter().collect();
-        read_extras::add_to(&nostr_client, &mut document, &notes, options.extras).await?;
+        read_extras::add_to(
+            &nostr_client,
+            &mut document,
+            &notes,
+            options.extras,
+            &contact_list.petnames(),
+        )
+        .await?;
         output::write_json(&document)?;
 
         if !all_events.is_empty() {
