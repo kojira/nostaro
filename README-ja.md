@@ -80,7 +80,7 @@ Wrote JSON output to following.json
 ```
 
 - 対応コマンドは大量に出力しうる **`following`** / **`followers`** / **`timeline`** /
-  **`search`**。他のコマンドもフラグ自体は受け付けますが本体を持たないため、
+  **`search`** / **`get`** / **`profile show`** / **`petname`**。他のコマンドもフラグ自体は受け付けますが本体を持たないため、
   紛らわしい空ファイルを残さずその旨を表示します
   (`No file output for this command; X was not written.`)。
 - 対応コマンドはファイルを**上書き**します。結果が空でもファイルは作成されるので、
@@ -98,9 +98,15 @@ JSON の形:
 
 | コマンド | ドキュメント |
 | --- | --- |
-| `following`, `followers` | `{"count": N, "users": [{"npub", "hex"}]}` |
+| `following`, `followers` | `{"count": N, "users": [{"npub", "hex", "petname"}]}` |
+| `petname list` | 同じ形で、petname のある人だけ |
+| `petname set`, `petname remove` | `{"published": bool, "changed": [{"hex", "npub", "petname"}], "unchanged": [hex], "not_following": [hex]}` |
 | `search` | `{"count": N, "events": [<nostr event>]}` |
 | `timeline`, `timeline --global` | `{"count": N, "notes": [{"event", "following", "is_self", "reactions"}]}` |
+
+`petname` は自分の kind:3 がその人に付けている名前です（[petname](#petname) を参照）。
+無ければキーごと省きます。`profile show` の JSON の一番上と、`--with-names` の
+`profiles` の各項目にも同じように入ります。
 
 `timeline` と `timeline --global` は同じコードで描画されるため、ドキュメントの形は
 どちらでも同じです（呼び出し側がどちらを実行したかで分岐する必要はありません）。
@@ -208,6 +214,12 @@ npub/hex の JSON 配列、1 行 1 npub のテキスト）。件数によらず 
 無料）。全エントリはリレーを読む前・発行する前に検証するので、不正なエントリがあれば
 その位置と値を示して失敗し、中途半端なリストを発行することはありません。
 `follow <npub>` を件数分ループすると 1 件ごとに kind:3 を発行してしまいます。
+JSON に `petname` があれば、新しくフォローする人にだけ付けます。既にフォロー中の人の
+petname は変えません。
+
+更新で変わるのは対象の人の分だけです。kind:3 のほかの人のリレーや petname、ほかのタグ、
+content はそのまま残ります。今のリストを読めないとき（どのリレーにも見つからず、答えな
+かったリレーがあるとき）は、何も発行せずエラーになります。
 
 `following` / `followers` が返すのは **npub だけ**で、表示名は出しません。
 一覧そのものは kind:3 を 1 回読めば終わりますが、名前を付けるには 1 件ごとに
@@ -217,6 +229,25 @@ kind:0 を読む必要があり（979 フォローなら 979 往復）、しか�
 ```bash
 nostaro profile show --pubkey <npub または hex>
 ```
+
+#### petname
+
+petname (NIP-02) は、フォローしている人に自分で付ける名前です。自分の kind:3 に入るので
+公開されます。
+
+```bash
+nostaro petname set npub1... alice
+nostaro petname remove npub1...
+nostaro petname list
+
+# まとめて付ける（kind:3 は 1 回だけ発行）
+nostaro petname set --from-file petnames.json
+```
+
+`petnames.json` は `{"users": [{"hex" か "npub", "petname"}]}` で、`petname` が空文字なら
+削除です。フォローしていない人は結果に出して残りを適用します。1 人だけの `set` /
+`remove` でフォローしていない人を指定するとエラーです。制御文字と前後の空白は除き、
+64 文字を超えた分は切ります。
 
 ### DM (ダイレクトメッセージ)
 
@@ -389,19 +420,10 @@ nostaro event --file event.json
 
 #### フォローリストを 1 イベントで増やす
 
-`follow` / `unfollow` は 1 回に 1 人だけです。大量に追加したいときは、現在のリストを
-JSON で取得し、新しい kind:3 を組み立てて 1 イベントとして発行します。
-
-```bash
-nostaro following --out current.json --out-format json
-jq '{kind: 3, content: "", tags: ([.users[].hex] + ["<new hex pubkey>"] | map(["p", .]))}' \
-  current.json > follows.json
-nostaro event --file follows.json
-```
-
-kind:3 は常にリスト全体を置き換えるため、何人分であってもイベントは 1 つです。
-そしてリスト全体を置き換えるからこそ、`p` の値に hex でないものが 1 つでもあれば、
-穴の空いたリストを発行せずファイルごと拒否します。
+`nostaro follow --from-file` を使ってください（[フォロー管理](#フォロー管理)を参照）。
+1 イベントで発行し、リストの残りを保ちます。`event --file` で kind:3 を発行すると、
+petname やリレーも含めてリスト全体がファイルの内容に置き換わります。`p` の値に hex で
+ないものが 1 つでもあれば、穴の空いたリストを発行せずファイルごと拒否します。
 
 ### 発行結果の確認
 

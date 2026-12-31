@@ -81,7 +81,7 @@ Wrote JSON output to following.json
 ```
 
 - Supported by **`following`**, **`followers`**, **`timeline`**, **`search`**,
-  **`get`** and **`profile show`** — the commands that can print a lot. Any other command accepts the flag but
+  **`get`**, **`profile show`** and **`petname`** — the commands that can print a lot. Any other command accepts the flag but
   has no bulk body; it says so (`No file output for this command; X was not
   written.`) instead of leaving a confusing empty file behind.
 - A supported command **overwrites** the file, and creates it even when the
@@ -103,13 +103,18 @@ JSON shapes:
 
 | Command | Document |
 | --- | --- |
-| `following`, `followers` | `{"count": N, "users": [{"npub", "hex"}]}` |
+| `following`, `followers` | `{"count": N, "users": [{"npub", "hex", "petname"}]}` |
+| `petname list` | the same, only the users who have a petname |
+| `petname set`, `petname remove` | `{"published": bool, "changed": [{"hex", "npub", "petname"}], "unchanged": [hex], "not_following": [hex]}` |
 | `search` | `{"count": N, "events": [<nostr event>]}` |
 | `timeline` (every scope) | `{"count": N, "notes": [{"event", "following", "is_self", "reactions"}]}` |
 | `get` | `{"count": N, "events": [<nostr event>], "missing": [hex]}`, plus `refs` / `ancestors` / `replies` when asked |
-| `profile show` | `{"hex", "npub", "metadata": <kind:0 fields> \| null}` |
+| `profile show` | `{"hex", "npub", "metadata": <kind:0 fields> \| null, "petname"}` |
 
-`timeline`, `search` and `get` add `"profiles": {hex: {"name", "display_name"}}`
+`petname` is the name your own kind:3 gives that user (see
+[Petnames](#petnames)); the key is left out when there is none.
+
+`timeline`, `search` and `get` add `"profiles": {hex: {"name", "display_name", "petname"}}`
 with `--with-names` and `"counts": {hex: {"replies", "reposts", "reactions"}}`
 with `--with-counts`; each is one batched relay read, whatever the number of
 notes. `get --with-refs` adds `"refs": [{"of", "role", "id", "event"}]`, where
@@ -238,6 +243,12 @@ the list would not change, so applying the same file twice is free. Every entry
 is validated before anything is read from a relay or published: a bad entry
 fails with its index and value, and no partial list is ever published. Looping
 `follow <npub>` over a file would instead publish one kind:3 per entry.
+A `petname` in the JSON is given to people who are newly followed; the petname of
+someone you already follow is not changed.
+
+An update changes only the entries it is about: the relays, petnames, other tags
+and content of your kind:3 stay as they are. If the current list cannot be read
+(no relay has it and some did not answer), the command fails and publishes nothing.
 
 `following` / `followers` list **npubs only** — no display names. The list
 itself is a single kind:3 read; attaching a name would mean one extra kind:0
@@ -247,6 +258,25 @@ usually piped into a script anyway. When you want a name, ask for it:
 ```bash
 nostaro profile show --pubkey <npub or hex>
 ```
+
+#### Petnames
+
+A petname (NIP-02) is your own name for someone you follow. It is stored in your
+kind:3, so it is public.
+
+```bash
+nostaro petname set npub1... alice
+nostaro petname remove npub1...
+nostaro petname list
+
+# Many at once, as one kind:3 event
+nostaro petname set --from-file petnames.json
+```
+
+`petnames.json` is `{"users": [{"hex" or "npub", "petname"}]}`; an empty `petname`
+removes it. Users you do not follow are reported and the rest is applied, while
+`set` / `remove` for a single user you do not follow fails. Control characters and
+surrounding spaces are dropped, and a petname is cut at 64 characters.
 
 ### DM (Direct Messages)
 
@@ -424,19 +454,11 @@ computes for you:
 
 #### Growing a follow list in one event
 
-`follow` / `unfollow` take one npub at a time. To add many people at once, fetch
-the current list as JSON, build the new kind:3 and publish it as a single event:
-
-```bash
-nostaro following --out current.json --out-format json
-jq '{kind: 3, content: "", tags: ([.users[].hex] + ["<new hex pubkey>"] | map(["p", .]))}' \
-  current.json > follows.json
-nostaro event --file follows.json
-```
-
-A kind:3 always replaces the whole list, so this is one event no matter how many
-people it contains — and because it replaces the list, nostaro refuses the whole
-file if any `p` value is not hex rather than publishing a list with a hole in it.
+Use `nostaro follow --from-file` (see [Follow Management](#follow-management)): it
+publishes one event and keeps the rest of your list. A kind:3 published with
+`event --file` replaces the whole list, including petnames and relays, with exactly
+what the file says; nostaro refuses the file if any `p` value is not hex rather than
+publishing a list with a hole in it.
 
 ### Publish results
 
